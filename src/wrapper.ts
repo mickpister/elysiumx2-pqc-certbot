@@ -35,6 +35,7 @@ import {
   kemDecapsulate,
   kemEncapsulate,
   loadOrCreateServerKeyring,
+  readExistingKeyringSuite,
   signBrowserBinding,
   signServerWrapBinding,
   syncMac,
@@ -424,7 +425,7 @@ export async function startWrapperServer(config: WrapperConfig): Promise<Running
   const pkTls = spkiFromCertificate(leafPem);
   const pkHash = pkTlsSha3Hex(pkTls);
 
-  const kemSuite: KemSuite = config.kemSuite ?? "ML-KEM-768";
+  const kemSuite: KemSuite = config.kemSuite ?? readExistingKeyringSuite(config.stateDir) ?? "ML-KEM-768";
   const defaultAead: AeadSuite = config.defaultAead ?? "AES-256-GCM";
   const { keyring } = loadOrCreateServerKeyring(config.stateDir, kemSuite);
   const bindingSig = signServerWrapBinding(keyring, pkTls);

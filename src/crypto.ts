@@ -135,7 +135,23 @@ export function persistServerKeyring(stateDir: string, keyring: ServerKeyring): 
   return keyPath;
 }
 
-export function loadOrCreateServerKeyring(stateDir: string, kemSuite: KemSuite = "ML-KEM-768"): { keyring: ServerKeyring; keyPath: string; created: boolean } {
+
+export function readExistingKeyringSuite(stateDir: string): KemSuite | null {
+  const keyPath = path.join(stateDir, "server-keyring.json");
+  if (!fs.existsSync(keyPath)) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(keyPath, "utf8")) as { kemSuite?: string };
+    return raw.kemSuite === "ML-KEM-1024" || raw.kemSuite === "ML-KEM-768" ? raw.kemSuite : null;
+  } catch {
+    return null;
+  }
+}
+
+export function loadOrCreateServerKeyring(
+  stateDir: string,
+  kemSuite: KemSuite = "ML-KEM-768",
+  options?: { allowRegenerate?: boolean },
+): { keyring: ServerKeyring; keyPath: string; created: boolean } {
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const keyPath = path.join(stateDir, "server-keyring.json");
   if (fs.existsSync(keyPath)) {
@@ -171,6 +187,11 @@ export function loadOrCreateServerKeyring(stateDir: string, kemSuite: KemSuite =
         keyPath,
         created: false,
       };
+    }
+    if (!options?.allowRegenerate) {
+      throw new Error(
+        `Server keyring KEM suite mismatch in ${keyPath}: existing keyring is ${raw.kemSuite} but ${kemSuite} was requested. Refusing to silently overwrite existing keyring (pass allowRegenerate: true only if you intend to replace the keyring and re-sign Taproot/delegation bindings).`,
+      );
     }
   }
   const keyring = generateServerKeyring(kemSuite);

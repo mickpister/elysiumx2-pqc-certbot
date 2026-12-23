@@ -186,7 +186,7 @@ describe("Taproot-style single-key ECDSA P-384 merge (ELYSIUMX2-MERGE-V1)", () =
     const dir = tmp("standalone-merge-");
     const stateDir = path.join(dir, "state");
     const tm = buildTaprootMergeIssueOptions({ domain: "merge.example", ipv4: "203.0.113.10", ipv6: "2001:db8::10", port: 443, stateDir });
-    const { keyring } = loadOrCreateServerKeyring(stateDir);
+    const { keyring } = loadOrCreateServerKeyring(stateDir, "ML-KEM-1024");
     expect(tm.binding.pqcMldsa65PubSha256).toBe(crypto.createHash("sha256").update(keyring.mlDsaPublic).digest("hex"));
     const gen = generateStandaloneP384LeafCert({ domain: "merge.example", boundIpv4: ["203.0.113.10"], boundIpv6: ["2001:db8::10"], outDir: path.join(dir, "tls"), taprootMerge: tm });
     expect(gen.taprootMerge).toBeTruthy();

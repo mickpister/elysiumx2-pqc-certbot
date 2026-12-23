@@ -662,8 +662,10 @@ export async function issueNativeLetsEncryptP384(options: NativeIssueOptions): P
         taprootMerge: options.taprootMerge
           ? { binding: options.taprootMerge.binding, metadataDirs: options.taprootMerge.metadataDirs }
           : undefined,
+        stateDir: options.stateDir ?? options.taprootMerge?.metadataDirs?.[0] ?? undefined,
         agreeTos: true,
-        renewBeforeDays: 30,
+        renewBeforeDays: computeSynchronizedRenewBeforeDays(new Date(x.validFrom), new Date(x.validTo)),
+        validityDays: Math.max(1, Math.round((new Date(x.validTo).getTime() - new Date(x.validFrom).getTime()) / 86_400_000)),
         issuedAt: new Date().toISOString(),
       },
       null,
@@ -700,29 +702,259 @@ export interface RenewalOutcome {
   certPath: string;
   action: "skipped" | "renewed" | "failed";
   daysRemaining?: number;
+  renewBeforeDays?: number;
+  validityDays?: number;
+  webServerReloaded?: string | null;
+  wrapperReloaded?: string | null;
+  notificationSent?: RenewalNotificationResult;
+  delegationSigningRequired?: boolean;
   error?: string;
 }
 
+export interface WebServerReloadResult {
+  webServer: string | null;
+  wrapper: string | null;
+}
+
+export interface RenewalNotificationEvent {
+  domain: string;
+  action: "renewed" | "failed" | "due" | "delegation-expiring";
+  daysRemaining: number;
+  validityDays?: number;
+  renewBeforeDays?: number;
+  certPath: string;
+  delegationExpiresAt?: string | null;
+  delegationDaysRemaining?: number | null;
+  ipfsLockActive?: boolean;
+  ipfsExpiresAt?: string | null;
+  offlineSigningRequired: boolean;
+  expectedBackupFilename?: string | null;
+  error?: string;
+}
+
+export interface RenewalNotificationResult {
+  logPath: string | null;
+  syslogSent: boolean;
+  mailSent: boolean;
+  summary: string;
+}
+
 /**
- * Check every certificate issued by the built-in native issuer under certBase and renew those
- * with renewBeforeDays or fewer days left (default 30 = day 60 of a 90-day certificate).
+ * Compute the synchronized renewal window from the certificate's actual validity lifetime:
+ * - Short-lived (<= 14 days): 1/3 of lifetime (min 1 day)
+ * - 90-day Let's Encrypt tier (<= 100 days): 14 days before expiry
+ * - 180-day tier (<= 200 days): 30 days before expiry
+ * - 365-day / 730-day tier (> 200 days): 45 days before expiry
  */
-export function tryReloadWebServer(): string | null {
-  const candidates: Array<[string, string[]]> = [
+export function computeSynchronizedRenewBeforeDays(
+  validFrom: Date,
+  validTo: Date,
+  explicitOverride?: number,
+): number {
+  if (typeof explicitOverride === "number" && Number.isFinite(explicitOverride) && explicitOverride > 0) {
+    return explicitOverride;
+  }
+  const validityDays = Math.max(1, Math.round((validTo.getTime() - validFrom.getTime()) / 86_400_000));
+  if (validityDays <= 14) return Math.max(1, Math.floor(validityDays / 3));
+  if (validityDays <= 100) return 14;
+  if (validityDays <= 200) return 30;
+  return 45;
+}
+
+/**
+ * Safely reload the active web server (nginx, apache2, httpd, caddy, haproxy) and
+ * the elysiumx2-pqc wrapper systemd service after certificate renewal.
+ */
+export function tryReloadWebServer(options?: {
+  reloadWrapper?: boolean;
+  execFn?: (cmd: string, args: string[]) => void;
+}): WebServerReloadResult {
+  const exec =
+    options?.execFn ??
+    ((cmd: string, args: string[]) => {
+      execFileSync(cmd, args, { stdio: "pipe", timeout: 5_000 });
+    });
+
+  const webCandidates: Array<[string, string[]]> = [
     ["nginx", ["-s", "reload"]],
     ["systemctl", ["reload", "nginx"]],
     ["systemctl", ["reload", "apache2"]],
+    ["systemctl", ["reload", "httpd"]],
     ["systemctl", ["reload", "caddy"]],
+    ["systemctl", ["reload", "haproxy"]],
   ];
-  for (const [cmd, args] of candidates) {
+  let webServer: string | null = null;
+  for (const [cmd, args] of webCandidates) {
     try {
-      execFileSync(cmd, args, { stdio: "pipe", timeout: 5_000 });
-      return cmd + " " + args.join(" ");
+      exec(cmd, args);
+      webServer = cmd + " " + args.join(" ");
+      break;
     } catch {
       // ignore if service/binary is unavailable
     }
   }
-  return null;
+
+  let wrapper: string | null = null;
+  if (options?.reloadWrapper !== false) {
+    const wrapperCandidates: Array<[string, string[]]> = [
+      ["systemctl", ["reload-or-restart", "elysiumx2-pqc.service"]],
+      ["systemctl", ["reload-or-restart", "elysiumx2-pqc-wrapper.service"]],
+    ];
+    for (const [cmd, args] of wrapperCandidates) {
+      try {
+        exec(cmd, args);
+        wrapper = cmd + " " + args.join(" ");
+        break;
+      } catch {
+        // ignore if systemd unit is unavailable
+      }
+    }
+  }
+
+  return { webServer, wrapper };
+}
+
+/**
+ * Emit a structured server renewal & signing notification via:
+ * 1. /var/log/elysiumx2-pqc/renewal-alerts.log (or fallback stateDir/renewal-alerts.log)
+ * 2. syslog / journald via `logger` (when present)
+ * 3. local server mail via `sendmail` or `mail` (when configured & available)
+ */
+export function sendRenewalNotification(
+  event: RenewalNotificationEvent,
+  options?: {
+    logPath?: string;
+    fallbackStateDir?: string;
+    mailTo?: string;
+    execFn?: (cmd: string, args: string[], input?: string) => void;
+  },
+): RenewalNotificationResult {
+  const exec =
+    options?.execFn ??
+    ((cmd: string, args: string[], input?: string) => {
+      execFileSync(cmd, args, { stdio: input !== undefined ? ["pipe", "pipe", "pipe"] : "pipe", input, timeout: 5_000 });
+    });
+
+  const signingNote = event.offlineSigningRequired
+    ? "ACTION REQUIRED: Offline Tier-1 parent signing is needed (" +
+      (event.expectedBackupFilename ?? "parental_root_private_key-<domain>-<fp8>-downloaded.py") +
+      ") to rotate child delegation" +
+      (event.ipfsLockActive ? " and pin the next IPFS successor anchor before updating DNS." : ".")
+    : "No offline parent signing required (existing leaf private key reused; pk_tls_sha3_256 unchanged).";
+
+  const summary = [
+    "[ElysiumX2 PQC Certbot] Renewal " + event.action.toUpperCase() + " for " + event.domain,
+    "  Certificate: " + event.certPath,
+    "  Days remaining: " + event.daysRemaining + (event.validityDays ? " (validity tier: " + event.validityDays + "d, window: " + (event.renewBeforeDays ?? "auto") + "d)" : ""),
+    ...(event.delegationExpiresAt ? ["  Child delegation expires: " + event.delegationExpiresAt + " (" + (event.delegationDaysRemaining ?? "?") + "d left)"] : []),
+    ...(event.ipfsExpiresAt ? ["  IPFS lock anchor expires: " + event.ipfsExpiresAt] : []),
+    ...(event.error ? ["  Error: " + event.error] : []),
+    "  Signing status: " + signingNote,
+  ].join("\n");
+
+  const logEntry = JSON.stringify({
+    timestamp: new Date().toISOString(),
+    ...event,
+    signingNote,
+  }) + "\n";
+
+  let writtenLogPath: string | null = null;
+  const logCandidates = [
+    options?.logPath ?? "/var/log/elysiumx2-pqc/renewal-alerts.log",
+    ...(options?.fallbackStateDir ? [path.join(options.fallbackStateDir, "renewal-alerts.log")] : []),
+  ];
+  for (const lp of logCandidates) {
+    try {
+      fs.mkdirSync(path.dirname(lp), { recursive: true, mode: 0o750 });
+      fs.appendFileSync(lp, logEntry, { mode: 0o640 });
+      writtenLogPath = lp;
+      break;
+    } catch {
+      // try fallback path
+    }
+  }
+
+  let syslogSent = false;
+  try {
+    exec("logger", ["-t", "elysiumx2-pqc-certbot", summary.replace(/\n/g, " | ")]);
+    syslogSent = true;
+  } catch {
+    // logger not installed
+  }
+
+  let mailSent = false;
+  const recipient = options?.mailTo?.trim();
+  if (recipient) {
+    const subject = "[ElysiumX2 Certbot] " + event.action.toUpperCase() + ": " + event.domain + (event.offlineSigningRequired ? " (Offline Parent Signing Required)" : "");
+    const rawMail = "To: " + recipient + "\nSubject: " + subject + "\n\n" + summary + "\n";
+    try {
+      exec("sendmail", ["-t"], rawMail);
+      mailSent = true;
+    } catch {
+      try {
+        exec("mail", ["-s", subject, recipient], summary + "\n");
+        mailSent = true;
+      } catch {
+        // neither sendmail nor mail available
+      }
+    }
+  }
+
+  return { logPath: writtenLogPath, syslogSent, mailSent, summary };
+}
+
+function inspectDelegationAndIpfsExpiry(stateDir: string | undefined, now: Date): {
+  delegationExpiresAt: string | null;
+  delegationDaysRemaining: number | null;
+  ipfsLockActive: boolean;
+  ipfsExpiresAt: string | null;
+  offlineSigningRequired: boolean;
+} {
+  if (!stateDir || !fs.existsSync(stateDir)) {
+    return {
+      delegationExpiresAt: null,
+      delegationDaysRemaining: null,
+      ipfsLockActive: false,
+      ipfsExpiresAt: null,
+      offlineSigningRequired: false,
+    };
+  }
+  let delegationExpiresAt: string | null = null;
+  let delegationDaysRemaining: number | null = null;
+  const delPath = path.join(stateDir, "child-delegation.json");
+  if (fs.existsSync(delPath)) {
+    try {
+      const d = JSON.parse(fs.readFileSync(delPath, "utf8")) as { valid_until?: string };
+      if (d.valid_until) {
+        delegationExpiresAt = d.valid_until;
+        delegationDaysRemaining = Math.round(((Date.parse(d.valid_until) - now.getTime()) / 86_400_000) * 100) / 100;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  let ipfsLockActive = false;
+  let ipfsExpiresAt: string | null = null;
+  let ipfsDaysRemaining: number | null = null;
+  const ipfsPath = path.join(stateDir, "ipfs-lock-state.json");
+  if (fs.existsSync(ipfsPath)) {
+    try {
+      const st = JSON.parse(fs.readFileSync(ipfsPath, "utf8")) as { cid?: string; expires_at?: string };
+      if (st.cid) {
+        ipfsLockActive = true;
+        if (st.expires_at) {
+          ipfsExpiresAt = st.expires_at;
+          ipfsDaysRemaining = (Date.parse(st.expires_at) - now.getTime()) / 86_400_000;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  const offlineSigningRequired =
+    (delegationDaysRemaining !== null && delegationDaysRemaining <= 14) ||
+    (ipfsDaysRemaining !== null && ipfsDaysRemaining <= 14);
+  return { delegationExpiresAt, delegationDaysRemaining, ipfsLockActive, ipfsExpiresAt, offlineSigningRequired };
 }
 
 export async function renewNativeCertificatesIfDue(options: {
@@ -731,15 +963,20 @@ export async function renewNativeCertificatesIfDue(options: {
   force?: boolean;
   now?: Date;
   fetchImpl?: typeof fetch;
-  /** F7: Reuse existing privkey.pem by default so parent-signed child-delegation.json pk_tls_sha3_256 remains valid. */
+  /** Reuse existing privkey.pem by default so parent-signed child-delegation.json pk_tls_sha3_256 remains valid. */
   reuseKey?: boolean;
   /** Optional stateDir to atomically update leaf-cert.pem after renewal. */
   stateDir?: string;
-  /** Optional safe web server reload hook after renewal (default false in tests, opt-in for timer/CLI). */
+  /** Safe web server + wrapper reload hook after renewal (default false in unit tests, true in CLI/timer). */
   reloadWebServer?: boolean;
+  /** Optional log path for renewal alert notifications (defaults to /var/log/elysiumx2-pqc/renewal-alerts.log). */
+  notificationLogPath?: string;
+  /** Optional injectable command executor for testing reloads and notifications without root/systemd. */
+  execFn?: (cmd: string, args: string[], input?: string) => void;
 }): Promise<RenewalOutcome[]> {
   const out: RenewalOutcome[] = [];
   if (!fs.existsSync(options.certBase)) return out;
+  const now = options.now ?? new Date();
   for (const entry of fs.readdirSync(options.certBase, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
     const dir = path.join(options.certBase, entry.name);
@@ -752,10 +989,41 @@ export async function renewNativeCertificatesIfDue(options: {
     } catch {
       continue;
     }
-    const days = options.renewBeforeDays ?? meta.renewBeforeDays ?? 30;
-    const check = checkLeafCertRenewal(certPath, days, options.now ?? new Date());
+    const explicitWindow = options.renewBeforeDays ?? (typeof meta.renewBeforeDays === "number" ? meta.renewBeforeDays : undefined);
+    const check = checkLeafCertRenewal(certPath, explicitWindow, now);
+    const targetStateDir = options.stateDir ?? meta.stateDir ?? meta.taprootMerge?.metadataDirs?.[0];
+    const delInfo = inspectDelegationAndIpfsExpiry(targetStateDir, now);
     if (!check.renewalDue && !options.force) {
-      out.push({ domain: meta.domain, certPath, action: "skipped", daysRemaining: check.daysRemaining });
+      let notificationSent: RenewalNotificationResult | undefined;
+      if (delInfo.offlineSigningRequired) {
+        notificationSent = sendRenewalNotification(
+          {
+            domain: meta.domain,
+            action: "delegation-expiring",
+            daysRemaining: check.daysRemaining,
+            validityDays: check.validityDays,
+            renewBeforeDays: check.renewBeforeDays,
+            certPath,
+            ...delInfo,
+          },
+          {
+            logPath: options.notificationLogPath,
+            fallbackStateDir: targetStateDir,
+            mailTo: meta.email ?? "root",
+            execFn: options.execFn,
+          },
+        );
+      }
+      out.push({
+        domain: meta.domain,
+        certPath,
+        action: "skipped",
+        daysRemaining: check.daysRemaining,
+        renewBeforeDays: check.renewBeforeDays,
+        validityDays: check.validityDays,
+        delegationSigningRequired: delInfo.offlineSigningRequired,
+        ...(notificationSent ? { notificationSent } : {}),
+      });
       continue;
     }
     try {
@@ -791,6 +1059,7 @@ export async function renewNativeCertificatesIfDue(options: {
         directoryUrl: meta.directoryUrl,
         accountDir: meta.accountDir,
         certDir: meta.certDir ?? options.certBase,
+        stateDir: targetStateDir,
         mode: meta.challengeMode,
         webroot: meta.webroot ?? undefined,
         httpPort: meta.httpPort,
@@ -798,8 +1067,7 @@ export async function renewNativeCertificatesIfDue(options: {
         existingPrivateKeyPem: !taprootOpt ? existingPrivKeyPem : undefined,
         taprootMerge: taprootOpt,
       });
-      // F7: Atomically update stateDir/leaf-cert.pem so the wrapper serves the renewed leaf certificate.
-      const targetStateDir = options.stateDir ?? meta.stateDir ?? meta.taprootMerge?.metadataDirs?.[0];
+      // Atomically update stateDir/leaf-cert.pem so the wrapper serves the renewed leaf certificate.
       if (targetStateDir && fs.existsSync(targetStateDir)) {
         const leafPem = extractLeafCertPem(fs.readFileSync(r.certPath, "utf8"));
         const leafDest = path.join(targetStateDir, "leaf-cert.pem");
@@ -807,12 +1075,76 @@ export async function renewNativeCertificatesIfDue(options: {
         fs.writeFileSync(leafTmp, leafPem + "\n", { mode: 0o644 });
         fs.renameSync(leafTmp, leafDest);
       }
+      let webServerReloaded: string | null = null;
+      let wrapperReloaded: string | null = null;
       if (options.reloadWebServer) {
-        tryReloadWebServer();
+        const reloaded = tryReloadWebServer({
+          reloadWrapper: true,
+          execFn: options.execFn ? (c, a) => options.execFn!(c, a) : undefined,
+        });
+        webServerReloaded = reloaded.webServer;
+        wrapperReloaded = reloaded.wrapper;
       }
-      out.push({ domain: meta.domain, certPath: r.certPath, action: "renewed", daysRemaining: check.daysRemaining });
+      const notificationSent = sendRenewalNotification(
+        {
+          domain: meta.domain,
+          action: "renewed",
+          daysRemaining: check.daysRemaining,
+          validityDays: check.validityDays,
+          renewBeforeDays: check.renewBeforeDays,
+          certPath: r.certPath,
+          ...delInfo,
+        },
+        {
+          logPath: options.notificationLogPath,
+          fallbackStateDir: targetStateDir,
+          mailTo: meta.email ?? "root",
+          execFn: options.execFn,
+        },
+      );
+      out.push({
+        domain: meta.domain,
+        certPath: r.certPath,
+        action: "renewed",
+        daysRemaining: check.daysRemaining,
+        renewBeforeDays: check.renewBeforeDays,
+        validityDays: check.validityDays,
+        webServerReloaded,
+        wrapperReloaded,
+        notificationSent,
+        delegationSigningRequired: delInfo.offlineSigningRequired,
+      });
     } catch (err) {
-      out.push({ domain: meta.domain, certPath, action: "failed", daysRemaining: check.daysRemaining, error: err instanceof Error ? err.message : String(err) });
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const notificationSent = sendRenewalNotification(
+        {
+          domain: meta.domain,
+          action: "failed",
+          daysRemaining: check.daysRemaining,
+          validityDays: check.validityDays,
+          renewBeforeDays: check.renewBeforeDays,
+          certPath,
+          ...delInfo,
+          error: errMsg,
+        },
+        {
+          logPath: options.notificationLogPath,
+          fallbackStateDir: targetStateDir,
+          mailTo: meta.email ?? "root",
+          execFn: options.execFn,
+        },
+      );
+      out.push({
+        domain: meta.domain,
+        certPath,
+        action: "failed",
+        daysRemaining: check.daysRemaining,
+        renewBeforeDays: check.renewBeforeDays,
+        validityDays: check.validityDays,
+        notificationSent,
+        delegationSigningRequired: delInfo.offlineSigningRequired,
+        error: errMsg,
+      });
     }
   }
   return out;
@@ -825,7 +1157,7 @@ export interface RenewalTimerOptions {
   enable?: boolean;
 }
 
-/** Write (and optionally enable) a daily systemd timer that renews native certificates around day 60. */
+/** Write (and optionally enable) a daily systemd timer that checks cert validity and renews in its synchronized window (14d before expiry on 90d certs). */
 export function installRenewalTimer(options: RenewalTimerOptions): { servicePath: string; timerPath: string; enabled: boolean; note: string } {
   const unitDir = options.unitDir ?? "/etc/systemd/system";
   fs.mkdirSync(unitDir, { recursive: true });
@@ -844,7 +1176,7 @@ export function installRenewalTimer(options: RenewalTimerOptions): { servicePath
   ].join("\n");
   const timer = [
     "[Unit]",
-    "Description=Daily ElysiumX2 Certbot renewal check (renews around day 60 of 90)",
+    "Description=Daily ElysiumX2 Certbot renewal check (14d window for 90d certs, 30d for 180d, 45d for 365d+)",
     "",
     "[Timer]",
     "OnCalendar=daily",
@@ -880,7 +1212,9 @@ export interface LeafRenewalCheck {
   certPath: string;
   subject: string;
   issuer: string;
+  validFrom: string;
   validTo: string;
+  validityDays: number;
   daysRemaining: number;
   renewBeforeDays: number;
   renewalDue: boolean;
@@ -889,22 +1223,28 @@ export interface LeafRenewalCheck {
 
 /**
  * Inspect the leaf X.509 certificate and report whether renewal is due.
- * Default renewBeforeDays = 30, i.e. renew at day 60 of a 90-day Let's Encrypt certificate.
+ * When renewBeforeDays is omitted, computes a lifetime-synchronized window:
+ * 14 days for 90-day Let's Encrypt certs, 30 days for 180-day, 45 days for 365-day+.
  */
-export function checkLeafCertRenewal(certPath: string, renewBeforeDays = 30, now: Date = new Date()): LeafRenewalCheck {
+export function checkLeafCertRenewal(certPath: string, renewBeforeDays?: number, now: Date = new Date()): LeafRenewalCheck {
   const pem = fs.readFileSync(certPath, "utf8");
   const leafPem = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/)?.[0] ?? pem;
   const x = new crypto.X509Certificate(leafPem);
+  const validFrom = new Date(x.validFrom);
   const validTo = new Date(x.validTo);
+  const validityDays = Math.max(1, Math.round((validTo.getTime() - validFrom.getTime()) / 86_400_000));
+  const effectiveWindow = computeSynchronizedRenewBeforeDays(validFrom, validTo, renewBeforeDays);
   const daysRemaining = (validTo.getTime() - now.getTime()) / 86_400_000;
   return {
     certPath,
     subject: x.subject.replace(/\n/g, ", "),
     issuer: x.issuer.replace(/\n/g, ", "),
+    validFrom: validFrom.toISOString(),
     validTo: validTo.toISOString(),
+    validityDays,
     daysRemaining: Math.round(daysRemaining * 100) / 100,
-    renewBeforeDays,
-    renewalDue: daysRemaining <= renewBeforeDays,
+    renewBeforeDays: effectiveWindow,
+    renewalDue: daysRemaining <= effectiveWindow,
     expired: daysRemaining <= 0,
   };
 }

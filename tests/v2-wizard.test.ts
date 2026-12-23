@@ -162,6 +162,7 @@ describe("v2.0.0 Ephemeral HTTPS Setup & Modify Wizard Daemon", () => {
       const issueData = JSON.parse(issueResp.body) as {
         ok: boolean;
         bundleFilename: string;
+        downloadedFilename: string;
         bundleSha256: string;
         bundleContent: string;
         selfTestChecks: Array<{ label: string; passed: boolean }>;
@@ -196,7 +197,7 @@ describe("v2.0.0 Ephemeral HTTPS Setup & Modify Wizard Daemon", () => {
       const confirm = await wizardRequest(wizard.port, "/api/confirm-scrub", {
         method: "POST",
         token: wizard.token,
-        body: { confirmed: true, verifiedSha256: issueData.bundleSha256 },
+        body: { confirmed: true, verifiedFilename: issueData.downloadedFilename, verifiedSha256: issueData.bundleSha256 },
       });
       expect(confirm.status).toBe(200);
 

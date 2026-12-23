@@ -1,4 +1,5 @@
 import dns from "node:dns/promises";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,6 +12,8 @@ import {
   type EndpointFirewallPolicy,
 } from "./delegation.js";
 import type { WrapperConfig } from "./wrapper.js";
+import type { KemSuite } from "./crypto.js";
+import { formatDownloadedParentFilename } from "./parent-bundle.js";
 
 export type ControlPanelKind = "plesk" | "cpanel" | "directadmin" | "webmin";
 
@@ -62,6 +65,51 @@ export interface ExistingInstallation {
   config: WrapperConfig | null;
   expiresAt: string | null;
   dnsAnchorRecord: string | null;
+  leafCert?: {
+    path: string;
+    subject: string;
+    issuer: string;
+    validFrom: string;
+    validTo: string;
+    validityDays: number;
+    daysRemaining: number;
+    sans: string[];
+    expired: boolean;
+  } | null;
+  renewal?: {
+    renewBeforeDays: number;
+    validityDays?: number;
+    challengeMode?: string;
+    staging?: boolean;
+    email?: string;
+    issuedAt?: string;
+    stateDir?: string;
+  } | null;
+  taprootMerge?: {
+    enabled: boolean;
+    boundDomain: string;
+    boundIpv4: string;
+    boundIpv6: string;
+    boundPort: string | number;
+  } | null;
+  ipfsLock?: {
+    enabled: boolean;
+    cid: string | null;
+    epoch: number;
+    issuedAt: string | null;
+    expiresAt: string | null;
+    parentPubFp: string | null;
+  } | null;
+  portShield?: Record<string, unknown> | null;
+  kemSuite?: KemSuite | null;
+  transport?: { mode: "unix" | "tcp"; value: string } | null;
+  stagedCutover?: {
+    pending: boolean;
+    stagedEpSha3: string | null;
+    stagedAnchorCid: string | null;
+    stagedAnchorEpoch: number | null;
+  };
+  expectedBackupFilename?: string | null;
 }
 
 export interface CdnCheckResult {
@@ -379,6 +427,169 @@ export function detectExistingInstallation(stateDir = "/etc/elysiumx2-pqc"): Exi
   const endpointFirewall = childDelegation?.endpoint_firewall ?? config?.endpointFirewall ?? null;
   const domain = childDelegation?.domain ?? endpointFirewall?.root_domain ?? config?.domain ?? null;
 
+  let leafCert: ExistingInstallation["leafCert"] = null;
+  const certFile = config?.certPath && fs.existsSync(config.certPath)
+    ? config.certPath
+    : fs.existsSync(path.join(stateDir, "leaf-cert.pem"))
+      ? path.join(stateDir, "leaf-cert.pem")
+      : null;
+  if (certFile) {
+    try {
+      const pem = fs.readFileSync(certFile, "utf8");
+      const firstPem = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/)?.[0] ?? pem;
+      const x = new crypto.X509Certificate(firstPem);
+      const validFrom = new Date(x.validFrom);
+      const validTo = new Date(x.validTo);
+      const validityDays = Math.max(1, Math.round((validTo.getTime() - validFrom.getTime()) / 86_400_000));
+      const daysRemaining = Math.round(((validTo.getTime() - Date.now()) / 86_400_000) * 100) / 100;
+      const sans = (x.subjectAltName ?? "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s.startsWith("DNS:"))
+        .map((s) => s.slice(4));
+      leafCert = {
+        path: certFile,
+        subject: x.subject.replace(/\n/g, ", "),
+        issuer: x.issuer.replace(/\n/g, ", "),
+        validFrom: validFrom.toISOString(),
+        validTo: validTo.toISOString(),
+        validityDays,
+        daysRemaining,
+        sans,
+        expired: daysRemaining <= 0,
+      };
+    } catch {
+      leafCert = null;
+    }
+  }
+
+  let ipfsLock: ExistingInstallation["ipfsLock"] = null;
+  const ipfsPath = path.join(stateDir, "ipfs-lock-state.json");
+  if (fs.existsSync(ipfsPath)) {
+    try {
+      const st = JSON.parse(fs.readFileSync(ipfsPath, "utf8")) as {
+        cid?: string;
+        epoch?: number;
+        issued_at?: string;
+        expires_at?: string;
+        parent_pub_fp?: string;
+      };
+      ipfsLock = {
+        enabled: Boolean(st.cid),
+        cid: st.cid ?? null,
+        epoch: typeof st.epoch === "number" ? st.epoch : 1,
+        issuedAt: st.issued_at ?? null,
+        expiresAt: st.expires_at ?? null,
+        parentPubFp: st.parent_pub_fp ?? null,
+      };
+    } catch {
+      ipfsLock = null;
+    }
+  }
+
+  let taprootMerge: ExistingInstallation["taprootMerge"] = null;
+  const tmCandidates = [
+    ...(certFile ? [path.join(path.dirname(certFile), "taproot-merge.json")] : []),
+    path.join(stateDir, "taproot-merge.json"),
+  ];
+  for (const tmf of tmCandidates) {
+    if (fs.existsSync(tmf)) {
+      try {
+        const tm = JSON.parse(fs.readFileSync(tmf, "utf8")) as {
+          bound_domain?: string;
+          bound_ipv4?: string;
+          bound_ipv6?: string;
+          bound_port?: string | number;
+        };
+        if (tm.bound_domain) {
+          taprootMerge = {
+            enabled: true,
+            boundDomain: tm.bound_domain,
+            boundIpv4: tm.bound_ipv4 ?? "",
+            boundIpv6: tm.bound_ipv6 ?? "",
+            boundPort: tm.bound_port ?? 443,
+          };
+          break;
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  let renewal: ExistingInstallation["renewal"] = null;
+  if (domain) {
+    const safeDom = domain.replace(/[^a-z0-9.-]/gi, "_");
+    const renCandidates = [
+      path.join(stateDir, "certs", safeDom, "renewal.json"),
+      path.join(stateDir, "certs", domain, "renewal.json"),
+    ];
+    for (const rf of renCandidates) {
+      if (fs.existsSync(rf)) {
+        try {
+          const r = JSON.parse(fs.readFileSync(rf, "utf8")) as Record<string, unknown>;
+          renewal = {
+            renewBeforeDays: typeof r.renewBeforeDays === "number" ? r.renewBeforeDays : 14,
+            validityDays: typeof r.validityDays === "number" ? r.validityDays : undefined,
+            challengeMode: typeof r.challengeMode === "string" ? r.challengeMode : undefined,
+            staging: r.staging === true,
+            email: typeof r.email === "string" ? r.email : undefined,
+            issuedAt: typeof r.issuedAt === "string" ? r.issuedAt : undefined,
+            stateDir: typeof r.stateDir === "string" ? r.stateDir : undefined,
+          };
+          break;
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  let stagedCutover: ExistingInstallation["stagedCutover"] = {
+    pending: false,
+    stagedEpSha3: null,
+    stagedAnchorCid: null,
+    stagedAnchorEpoch: null,
+  };
+  const stagedDelPath = path.join(stateDir, "staged-child-delegation.json");
+  const stagedAnchorMetaPath = path.join(stateDir, "staged-ipfs-anchor-meta.json");
+  if (fs.existsSync(stagedDelPath)) {
+    try {
+      const sd = JSON.parse(fs.readFileSync(stagedDelPath, "utf8")) as { ep_sha3?: string };
+      let stagedCid: string | null = null;
+      let stagedEpoch: number | null = null;
+      if (fs.existsSync(stagedAnchorMetaPath)) {
+        const sm = JSON.parse(fs.readFileSync(stagedAnchorMetaPath, "utf8")) as { cid?: string; epoch?: number };
+        stagedCid = sm.cid ?? null;
+        stagedEpoch = typeof sm.epoch === "number" ? sm.epoch : null;
+      }
+      stagedCutover = {
+        pending: true,
+        stagedEpSha3: sd.ep_sha3 ?? null,
+        stagedAnchorCid: stagedCid,
+        stagedAnchorEpoch: stagedEpoch,
+      };
+    } catch {
+      // ignore
+    }
+  }
+
+  const rawCfg = config as (WrapperConfig & { port_shield?: Record<string, unknown> }) | null;
+  const portShield = rawCfg?.port_shield ?? null;
+  const kemSuite = config?.kemSuite ?? null;
+  const transport: ExistingInstallation["transport"] = config
+    ? config.socketPath
+      ? { mode: "unix", value: config.socketPath }
+      : { mode: "tcp", value: `${config.listenHost}:${config.listenPort}` }
+    : null;
+
+  const fpSource = ipfsLock?.parentPubFp
+    ?? (childDelegation?.parent_root_spki
+      ? crypto.createHash("sha256").update(Buffer.from(childDelegation.parent_root_spki, "base64")).digest("hex")
+      : null);
+  const expectedBackupFilename =
+    domain && fpSource ? formatDownloadedParentFilename(domain, fpSource) : null;
+
   return {
     installed,
     stateDir,
@@ -389,20 +600,20 @@ export function detectExistingInstallation(stateDir = "/etc/elysiumx2-pqc"): Exi
     childDelegation,
     config,
     expiresAt: childDelegation?.valid_until ?? null,
+    leafCert,
+    renewal,
+    taprootMerge,
+    ipfsLock,
+    portShield,
+    kemSuite,
+    transport,
+    stagedCutover,
+    expectedBackupFilename,
     dnsAnchorRecord: (() => {
       if (!domain || !childDelegation?.pk_child_dsa_sha3_256) return null;
-      let ipfsSuffix = "";
-      try {
-        const ipfsPath = path.join(stateDir, "ipfs-lock-state.json");
-        if (fs.existsSync(ipfsPath)) {
-          const st = JSON.parse(fs.readFileSync(ipfsPath, "utf8")) as { cid?: string; epoch?: number; expires_at?: string };
-          if (st.cid) {
-            ipfsSuffix = `; ipfs_cid=${st.cid}${st.epoch ? "; ipfs_epoch=" + st.epoch : ""}${st.expires_at ? "; ipfs_exp=" + st.expires_at : ""}`;
-          }
-        }
-      } catch {
-        // ignore unreadable ipfs-lock-state.json
-      }
+      const ipfsSuffix = ipfsLock?.cid
+        ? `; ipfs_cid=${ipfsLock.cid}${ipfsLock.epoch ? "; ipfs_epoch=" + ipfsLock.epoch : ""}${ipfsLock.expiresAt ? "; ipfs_exp=" + ipfsLock.expiresAt : ""}`
+        : "";
       return `_elysiumx2-pqc.${domain} IN TXT "v=elysiumx2-pqc-v2; child_dsa_sha3=${childDelegation.pk_child_dsa_sha3_256}${childDelegation.ep_sha3 ? "; ep_sha3=" + childDelegation.ep_sha3 : ""}${ipfsSuffix}"`;
     })(),
   };

@@ -296,7 +296,7 @@ describe("Built-in native Let's Encrypt issuer (mock public CA end-to-end)", () 
     const renewal = checkLeafCertRenewal(r.certPath);
     expect(renewal.renewalDue).toBe(false);
     expect(renewal.daysRemaining).toBeGreaterThan(80);
-    expect(renewal.renewBeforeDays).toBe(30);
+    expect(renewal.renewBeforeDays).toBe(14);
     const soon = checkLeafCertRenewal(r.certPath, 30, new Date(Date.now() + 65 * 86_400_000));
     expect(soon.renewalDue).toBe(true);
     expect(soon.daysRemaining).toBeLessThan(30);
@@ -401,7 +401,7 @@ describe("Automatic 60-day renewal", () => {
     const skip = await renewNativeCertificatesIfDue({ certBase: certDir });
     expect(skip).toEqual([expect.objectContaining({ domain: "renew.example.com", action: "skipped" })]);
     const before = fs.readFileSync(first.certPath, "utf8");
-    const renewed = await renewNativeCertificatesIfDue({ certBase: certDir, now: new Date(Date.now() + 65 * 86_400_000) });
+    const renewed = await renewNativeCertificatesIfDue({ certBase: certDir, now: new Date(Date.now() + 77 * 86_400_000) });
     expect(renewed[0].action).toBe("renewed");
     expect(fs.readFileSync(first.certPath, "utf8")).not.toBe(before);
     expect((fs.statSync(first.keyPath).mode & 0o777).toString(8)).toBe("600");

@@ -52,6 +52,7 @@ import {
   type PinningOutcome,
 } from "../ipfs-pin.js";
 import { generateParentalRootBundle, PARENTAL_ROOT_FILENAME, type ParentalRootBundleResult } from "../parental-root.js";
+import { zeroizeParentBundle } from "../parent-bundle.js";
 import { IPFS_LOCK_WARNING_TEXT, IPFS_LOCK_WARNING_TITLE, IPFS_LOCK_WARNING_BODY, printIpfsLockWarningToStdout } from "./disclaimer.js";
 
 export class PhaseError extends Error {
@@ -111,6 +112,10 @@ export interface SuccessorResult {
   prevCid: string | null;
   epoch: number;
   expiresAt: string;
+  domain: string;
+  epSha3: string | null;
+  childPubFp: string;
+  staged: boolean;
   gate2Record: string;
   anchorBytes: Uint8Array;
 }
@@ -273,8 +278,12 @@ export class PhaseEngine {
     const taprootMetaPath = path.join(this.opts.stateDir, "taproot-merge.json");
     const existingKeyringPath = path.join(this.opts.stateDir, "server-keyring.json");
     if (fs.existsSync(taprootMetaPath) && fs.existsSync(existingKeyringPath)) {
-      const { keyring: existing } = loadOrCreateServerKeyring(this.opts.stateDir, pol.kemSuite);
-      this.childKeyring = existing.kemSuite === pol.kemSuite ? existing : generateServerKeyring(pol.kemSuite);
+      try {
+        const { keyring: existing } = loadOrCreateServerKeyring(this.opts.stateDir, pol.kemSuite);
+        this.childKeyring = existing;
+      } catch (err) {
+        throw new PhaseError(err instanceof Error ? err.message : String(err), 409);
+      }
     } else {
       this.childKeyring = generateServerKeyring(pol.kemSuite);
     }
@@ -434,15 +443,18 @@ export class PhaseEngine {
   }
 
   // ---------------- Phase 6 ----------------
-  exportParent(): ParentalRootBundleResult {
+  exportParent(exportOpts?: { inMemory?: boolean }): ParentalRootBundleResult {
     if (!this.gate2Passed) throw new PhaseError("Gate 2 DNS anchor must be verified before exporting parental_root_private_key.py", 403);
     if (!this.parent || !this.policy) throw new PhaseError("Keys not generated", 409);
-    if (this.bundle && fs.existsSync(this.bundle.filePath)) return this.bundle;
+    if (this.bundle && (exportOpts?.inMemory ? Boolean(this.bundle.contentBuffer?.length) : Boolean(this.bundle.filePath && fs.existsSync(this.bundle.filePath)))) {
+      return this.bundle;
+    }
     this.bundle = generateParentalRootBundle({
       rootDomain: this.policy.rootDomain,
       endpointFirewall: this.policy.endpointFirewall,
       outputDir: this.opts.workDir,
       hybridParent: this.parent,
+      inMemory: exportOpts?.inMemory,
       custody: {
         ipfsLockEnabled: this.policy.ipfsLockEnabled,
         currentCid: this.cid,
@@ -524,6 +536,8 @@ export class PhaseEngine {
       this.childKeyring.zkSecretScalar.fill(0);
     }
     this.privatePortsSalt?.fill(0);
+    zeroizeParentBundle(this.bundle);
+    this.bundle = null;
   }
 }
 
@@ -556,7 +570,12 @@ export function readStoredLockState(stateDir: string): StoredLockState | null {
  *  - prev_cid equals the current CID and epoch = current epoch + 1
  *  - validity span <= 730 days
  */
-export function applySuccessorAnchor(stateDir: string, successorBytes: Uint8Array, nowMs = Date.now()): SuccessorResult {
+export function applySuccessorAnchor(
+  stateDir: string,
+  successorBytes: Uint8Array,
+  nowMs = Date.now(),
+  opts?: { stageOnly?: boolean; expectedEpSha3?: string | null; expectedChildPubFp?: string | null },
+): SuccessorResult {
   const state = readStoredLockState(stateDir);
   const currentFile = path.join(stateDir, ANCHOR_STATE_FILENAME);
   if (!state || !state.cid || !fs.existsSync(currentFile)) throw new PhaseError("No active IPFS Cybersecurity Lock anchor on this server", 409);
@@ -572,6 +591,12 @@ export function applySuccessorAnchor(stateDir: string, successorBytes: Uint8Arra
   if (p.parent_pub_b64 !== current.payload.parent_pub_b64 || p.parent_mldsa65_pub_b64 !== current.payload.parent_mldsa65_pub_b64) {
     throw new PhaseError("Successor anchor is signed by a different Tier-1 Parent Root (possible unauthorized re-install)", 403);
   }
+  if (opts?.expectedEpSha3 && p.ep_sha3 && p.ep_sha3.toLowerCase() !== opts.expectedEpSha3.toLowerCase()) {
+    throw new PhaseError("Successor anchor ep_sha3 does not match staged delegation ep_sha3", 422);
+  }
+  if (opts?.expectedChildPubFp && p.child_pub_fp && p.child_pub_fp.toLowerCase() !== opts.expectedChildPubFp.toLowerCase()) {
+    throw new PhaseError("Successor anchor child_pub_fp does not match staged delegation pk_child_dsa_sha3_256", 422);
+  }
   const currentExpired = nowMs > Date.parse(current.payload.expires_at);
   if (!currentExpired) {
     if (p.prev_cid !== currentCid) throw new PhaseError("Successor anchor prev_cid does not point to the current anchor CID", 422);
@@ -581,8 +606,34 @@ export function applySuccessorAnchor(stateDir: string, successorBytes: Uint8Arra
   }
   if (Date.parse(p.issued_at) < Date.parse(current.payload.issued_at)) throw new PhaseError("Successor issued_at precedes current anchor", 422);
   const cid = computeCidV1Raw(successorBytes);
-  fs.writeFileSync(currentFile, Buffer.from(successorBytes), { mode: 0o644 });
   const next: StoredLockState = { ...state, cid, epoch: p.epoch, issued_at: p.issued_at, expires_at: p.expires_at };
-  fs.writeFileSync(path.join(stateDir, PARENT_HYBRID_STATE_FILENAME), JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
-  return { cid, prevCid: p.prev_cid, epoch: p.epoch, expiresAt: p.expires_at, gate2Record: "", anchorBytes: successorBytes };
+  if (opts?.stageOnly) {
+    fs.writeFileSync(path.join(stateDir, "staged-ipfs-anchor.json"), Buffer.from(successorBytes), { mode: 0o644 });
+    fs.writeFileSync(path.join(stateDir, "staged-ipfs-anchor-meta.json"), JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
+  } else {
+    fs.writeFileSync(currentFile, Buffer.from(successorBytes), { mode: 0o644 });
+    fs.writeFileSync(path.join(stateDir, PARENT_HYBRID_STATE_FILENAME), JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
+  }
+  return {
+    cid,
+    prevCid: p.prev_cid,
+    epoch: p.epoch,
+    expiresAt: p.expires_at,
+    domain: p.domain,
+    epSha3: p.ep_sha3 ?? null,
+    childPubFp: p.child_pub_fp,
+    staged: Boolean(opts?.stageOnly),
+    gate2Record: "",
+    anchorBytes: successorBytes,
+  };
+}
+
+export function promoteStagedAnchor(stateDir: string): StoredLockState | null {
+  const stagedAnchor = path.join(stateDir, "staged-ipfs-anchor.json");
+  const stagedMeta = path.join(stateDir, "staged-ipfs-anchor-meta.json");
+  if (!fs.existsSync(stagedAnchor) || !fs.existsSync(stagedMeta)) return null;
+  const meta = JSON.parse(fs.readFileSync(stagedMeta, "utf8")) as StoredLockState;
+  fs.renameSync(stagedAnchor, path.join(stateDir, ANCHOR_STATE_FILENAME));
+  fs.renameSync(stagedMeta, path.join(stateDir, PARENT_HYBRID_STATE_FILENAME));
+  return meta;
 }

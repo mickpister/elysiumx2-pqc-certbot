@@ -1,8 +1,10 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { extractLeafCertPem, hex, pkTlsSha3Hex, sha3, spkiFromCertificate } from "./bytes.js";
 import {
   loadOrCreateServerKeyring,
+  readExistingKeyringSuite,
   signServerWrapBinding,
   verifyServerWrapBinding,
   type AeadSuite,
@@ -21,6 +23,174 @@ import {
 } from "./delegation.js";
 import { DEFAULT_FALLBACK_TCP_PORT } from "./discover.js";
 import { PQC_HEADER_VALUE, type WrapperConfig } from "./wrapper.js";
+
+
+export const DEFAULT_SERVICE_USER = "elysiumx2-pqc";
+export const PORT_SHIELD_LOG_DIR = "/var/log/elysiumx2-pqc";
+
+const WEB_SERVER_GROUP_CANDIDATES = ["www-data", "nginx", "apache", "httpd", "caddy"] as const;
+
+/**
+ * Inspect /etc/group (under rootDir) to detect the installed reverse-proxy web server group
+ * so SupplementaryGroups= grants read/write access to the 0660 Unix domain socket.
+ */
+export function detectWebServerGroup(rootDir = "/"): string | null {
+  const groupFile = path.resolve(rootDir) === "/" ? "/etc/group" : path.join(path.resolve(rootDir), "etc/group");
+  if (!fs.existsSync(groupFile)) return null;
+  try {
+    const content = fs.readFileSync(groupFile, "utf8");
+    const present = new Set<string>();
+    for (const line of content.split(/\r?\n/)) {
+      const name = line.split(":")[0]?.trim();
+      if (name) present.add(name);
+    }
+    for (const candidate of WEB_SERVER_GROUP_CANDIDATES) {
+      if (present.has(candidate)) return candidate;
+    }
+  } catch {
+    // ignore unreadable /etc/group
+  }
+  return null;
+}
+
+/** Render systemd sysusers.d drop-in for idempotent static service user/group creation. */
+export function renderSysusersConf(serviceUser = DEFAULT_SERVICE_USER, serviceGroup = serviceUser): string {
+  return [
+    "# ElysiumX2 Post-Quantum Certbot static unprivileged service user/group",
+    "# Install to /etc/sysusers.d/elysiumx2-pqc.conf and run: systemd-sysusers",
+    "g " + serviceGroup + " -",
+    "u " + serviceUser + ' - "ElysiumX2 PQC Wrapper" /var/lib/elysiumx2-pqc /usr/sbin/nologin',
+    "",
+  ].join("\n");
+}
+
+/** Render systemd tmpfiles.d drop-in ensuring stateDir and Port Shield log dir ownership/permissions. */
+export function renderTmpfilesConf(options: {
+  stateDir: string;
+  logDir?: string;
+  serviceUser?: string;
+  serviceGroup?: string;
+}): string {
+  const user = options.serviceUser ?? DEFAULT_SERVICE_USER;
+  const group = options.serviceGroup ?? user;
+  const logDir = options.logDir ?? PORT_SHIELD_LOG_DIR;
+  return [
+    "# ElysiumX2 Post-Quantum Certbot directory ownership & permissions",
+    "# Install to /etc/tmpfiles.d/elysiumx2-pqc.conf and run: systemd-tmpfiles --create",
+    "d " + path.resolve(options.stateDir) + " 0750 " + user + " " + group + " -",
+    "d " + logDir + " 0750 " + user + " " + group + " -",
+    "Z " + path.resolve(options.stateDir) + " - " + user + " " + group + " -",
+    "Z " + logDir + " - " + user + " " + group + " -",
+    "",
+  ].join("\n");
+}
+
+export interface ProvisionServiceUserResult {
+  serviceUser: string;
+  serviceGroup: string;
+  groupCreated: boolean;
+  userCreated: boolean;
+  chownedPaths: string[];
+  commandsRun: string[];
+  warnings: string[];
+}
+
+/**
+ * Idempotently create the unprivileged elysiumx2-pqc system user & group and chown
+ * stateDir + /var/log/elysiumx2-pqc so systemd starts cleanly without status=217/USER or EACCES.
+ */
+export function provisionServiceUser(options: {
+  stateDir: string;
+  logDir?: string;
+  serviceUser?: string;
+  serviceGroup?: string;
+  execFn?: (cmd: string, args: string[]) => void;
+}): ProvisionServiceUserResult {
+  const serviceUser = options.serviceUser ?? DEFAULT_SERVICE_USER;
+  const serviceGroup = options.serviceGroup ?? serviceUser;
+  const logDir = options.logDir ?? PORT_SHIELD_LOG_DIR;
+  const exec =
+    options.execFn ??
+    ((cmd: string, args: string[]) => {
+      execFileSync(cmd, args, { stdio: "pipe", timeout: 10_000 });
+    });
+
+  const commandsRun: string[] = [];
+  const warnings: string[] = [];
+  let groupCreated = false;
+  let userCreated = false;
+
+  const run = (cmd: string, args: string[]) => {
+    commandsRun.push(cmd + " " + args.join(" "));
+    exec(cmd, args);
+  };
+
+  let groupExists = false;
+  try {
+    run("getent", ["group", serviceGroup]);
+    groupExists = true;
+  } catch {
+    groupExists = false;
+  }
+  if (!groupExists) {
+    try {
+      run("groupadd", ["--system", serviceGroup]);
+      groupCreated = true;
+    } catch (err) {
+      warnings.push("groupadd failed: " + (err instanceof Error ? err.message : String(err)));
+    }
+  }
+
+  let userExists = false;
+  try {
+    run("id", ["-u", serviceUser]);
+    userExists = true;
+  } catch {
+    userExists = false;
+  }
+  if (!userExists) {
+    try {
+      run("useradd", [
+        "--system",
+        "--no-create-home",
+        "--shell",
+        "/usr/sbin/nologin",
+        "-g",
+        serviceGroup,
+        serviceUser,
+      ]);
+      userCreated = true;
+    } catch (err) {
+      warnings.push("useradd failed: " + (err instanceof Error ? err.message : String(err)));
+    }
+  }
+
+  const chownedPaths: string[] = [];
+  for (const target of [path.resolve(options.stateDir), logDir]) {
+    try {
+      fs.mkdirSync(target, { recursive: true, mode: 0o750 });
+    } catch (err) {
+      warnings.push("mkdir " + target + " failed: " + (err instanceof Error ? err.message : String(err)));
+      continue;
+    }
+    try {
+      run("chown", ["-R", serviceUser + ":" + serviceGroup, target]);
+      chownedPaths.push(target);
+    } catch (err) {
+      warnings.push("chown " + target + " failed: " + (err instanceof Error ? err.message : String(err)));
+    }
+  }
+
+  return {
+    serviceUser,
+    serviceGroup,
+    groupCreated,
+    userCreated,
+    chownedPaths,
+    commandsRun,
+    warnings,
+  };
+}
 
 export interface WrapGenerationOptions {
   certPath: string;
@@ -43,6 +213,9 @@ export interface WrapGenerationOptions {
   kemSuite?: KemSuite;
   defaultAead?: AeadSuite;
   serviceUser?: string;
+  webServerGroup?: string | null;
+  logDir?: string;
+  rootDir?: string;
 }
 
 export interface GeneratedWrapArtifacts {
@@ -51,6 +224,9 @@ export interface GeneratedWrapArtifacts {
   keyringPath: string;
   delegationPath: string | null;
   systemdUnitPath: string;
+  sysusersConfPath: string;
+  tmpfilesConfPath: string;
+  webServerGroup: string | null;
   nginxSnippetPath: string;
   apacheSnippetPath: string;
   caddySnippetPath: string;
@@ -63,6 +239,8 @@ export interface GeneratedWrapArtifacts {
   childDelegation: ChildDelegation | null;
   config: WrapperConfig;
   systemdUnit: string;
+  sysusersConf: string;
+  tmpfilesConf: string;
   nginxSnippet: string;
   apacheSnippet: string;
   caddySnippet: string;
@@ -74,10 +252,12 @@ export function renderSystemdUnit(options: {
   socketPath?: string;
   serviceUser?: string;
   serviceGroup?: string;
-  webServerGroup?: string;
+  webServerGroup?: string | null;
+  logDir?: string;
 }): string {
-  const user = options.serviceUser ?? "elysiumx2-pqc";
+  const user = options.serviceUser ?? DEFAULT_SERVICE_USER;
   const group = options.serviceGroup ?? user;
+  const logDir = options.logDir ?? PORT_SHIELD_LOG_DIR;
   const runtimeDirLines = options.socketPath
     ? [
         "RuntimeDirectory=elysiumx2-pqc",
@@ -88,9 +268,9 @@ export function renderSystemdUnit(options: {
   const supGroupLines = options.webServerGroup
     ? ["SupplementaryGroups=" + options.webServerGroup]
     : [];
-  const rwPaths = options.socketPath
-    ? options.stateDir + " " + path.dirname(options.socketPath)
-    : options.stateDir;
+  const rwList = [options.stateDir, logDir];
+  if (options.socketPath) rwList.push(path.dirname(options.socketPath));
+  const rwPaths = Array.from(new Set(rwList)).join(" ");
 
   return [
     "[Unit]",
@@ -223,7 +403,7 @@ export function generateWrapArtifacts(options: WrapGenerationOptions): Generated
   const pkTls = spkiFromCertificate(leafPem);
   const pkHash = pkTlsSha3Hex(pkTls);
 
-  const kemSuite: KemSuite = options.kemSuite ?? "ML-KEM-768";
+  const kemSuite: KemSuite = options.kemSuite ?? readExistingKeyringSuite(options.stateDir) ?? "ML-KEM-768";
   const defaultAead: AeadSuite = options.defaultAead ?? "AES-256-GCM";
   const normFirewall = options.endpointFirewall
     ? normalizeEndpointFirewallPolicy(options.endpointFirewall)
@@ -304,14 +484,32 @@ export function generateWrapArtifacts(options: WrapGenerationOptions): Generated
   const configPath = path.join(options.stateDir, "wrapper.json");
   fs.writeFileSync(configPath, JSON.stringify(config, null, 2) + "\n", { mode: 0o600 });
 
+  const webServerGroup =
+    options.webServerGroup !== undefined ? options.webServerGroup : detectWebServerGroup(options.rootDir ?? "/");
+  const serviceUser = options.serviceUser ?? DEFAULT_SERVICE_USER;
   const systemdUnit = renderSystemdUnit({
     configPath: path.resolve(configPath),
     stateDir: path.resolve(options.stateDir),
     socketPath: options.socketPath,
-    serviceUser: options.serviceUser,
+    serviceUser,
+    webServerGroup,
+    logDir: options.logDir,
   });
   const systemdUnitPath = path.join(options.stateDir, "elysiumx2-pqc-wrapper.service");
   fs.writeFileSync(systemdUnitPath, systemdUnit, { mode: 0o644 });
+
+  const sysusersConf = renderSysusersConf(serviceUser, serviceUser);
+  const sysusersConfPath = path.join(options.stateDir, "elysiumx2-pqc.sysusers.conf");
+  fs.writeFileSync(sysusersConfPath, sysusersConf, { mode: 0o644 });
+
+  const tmpfilesConf = renderTmpfilesConf({
+    stateDir: path.resolve(options.stateDir),
+    logDir: options.logDir,
+    serviceUser,
+    serviceGroup: serviceUser,
+  });
+  const tmpfilesConfPath = path.join(options.stateDir, "elysiumx2-pqc.tmpfiles.conf");
+  fs.writeFileSync(tmpfilesConfPath, tmpfilesConf, { mode: 0o644 });
 
   const nginxSnippet = renderNginxSnippet(listenHost, listenPort, false, options.socketPath);
   const nginxSnippetPath = path.join(options.stateDir, "nginx-elysiumx2-pqc.conf");
@@ -331,6 +529,9 @@ export function generateWrapArtifacts(options: WrapGenerationOptions): Generated
     keyringPath,
     delegationPath,
     systemdUnitPath,
+    sysusersConfPath,
+    tmpfilesConfPath,
+    webServerGroup,
     nginxSnippetPath,
     apacheSnippetPath,
     caddySnippetPath,
@@ -343,6 +544,8 @@ export function generateWrapArtifacts(options: WrapGenerationOptions): Generated
     childDelegation,
     config,
     systemdUnit,
+    sysusersConf,
+    tmpfilesConf,
     nginxSnippet,
     apacheSnippet,
     caddySnippet,

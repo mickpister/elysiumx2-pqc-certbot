@@ -22,7 +22,7 @@ import {
   prepareLeafKeyP384,
   type TaprootMergeIssueOptions,
 } from "./letsencrypt-native.js";
-import { loadOrCreateServerKeyring } from "./crypto.js";
+import { loadOrCreateServerKeyring, readExistingKeyringSuite, type KemSuite } from "./crypto.js";
 import {
   p384UncompressedFromCertificate,
   writeTaprootMergeMetadata,
@@ -42,6 +42,7 @@ export function buildTaprootMergeIssueOptions(input: {
   ipv6?: string | null;
   port?: number | string;
   stateDir: string;
+  kemSuite?: KemSuite;
   pqcMldsa65PubSha256?: string;
   pqcMlkem768PubSha256?: string;
   mergedPrivateKeyPem?: string;
@@ -51,7 +52,9 @@ export function buildTaprootMergeIssueOptions(input: {
   let mldsa = input.pqcMldsa65PubSha256;
   let mlkem = input.pqcMlkem768PubSha256;
   if (!mldsa || !mlkem) {
-    const { keyring } = loadOrCreateServerKeyring(input.stateDir);
+    const effectiveSuite: KemSuite =
+      input.kemSuite ?? readExistingKeyringSuite(input.stateDir) ?? "ML-KEM-1024";
+    const { keyring } = loadOrCreateServerKeyring(input.stateDir, effectiveSuite);
     mldsa = mldsa || cryptoModule.createHash("sha256").update(keyring.mlDsaPublic).digest("hex");
     mlkem = mlkem || cryptoModule.createHash("sha256").update(keyring.mlKemPublic).digest("hex");
   }
@@ -864,6 +867,7 @@ export function planFreePublicP384Issuance(options: FreePublicPlanOptions): Free
 }
 
 export interface FreePublicIssueOptions extends FreePublicPlanOptions {
+  stateDir?: string;
   /** Actually execute the issuance (default true). When false, only the plan is returned. */
   execute?: boolean;
   timeoutMs?: number;
@@ -930,6 +934,7 @@ export async function issueFreePublicP384Cert(options: FreePublicIssueOptions): 
       directoryUrl: options.directoryUrl,
       accountDir: options.accountDir ?? path.join(under("/etc/elysiumx2-pqc/account")),
       certDir: options.certDir ?? under(DEFAULT_PUBLIC_CERT_DIR),
+      stateDir: options.stateDir,
       webroot: plan.challengeMode === "webroot" ? plan.webroot ?? undefined : undefined,
       mode: plan.challengeMode,
       httpPort: options.httpPort,

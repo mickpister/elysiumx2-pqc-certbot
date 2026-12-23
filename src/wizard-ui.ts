@@ -658,7 +658,7 @@ export function renderWizardHtml(options: {
       <div id="methodUploadBox" class="card hidden" style="margin-top:14px; background:var(--card-2);">
         <h3>Method B — Temporary Parent .py Upload + Auto-Shred</h3>
         <div class="alert warn">
-          <strong>ANTI-RENAME WARNING:</strong> Upload your <code>elysiumx2-parent-*.py</code> file below or place it in <code>/tmp/elysiumx2-parent-upload/</code>. Do NOT rename it on the server to evade deletion. It is multi-pass shredded from disk immediately after authentication, and you then choose actions in the Modify Actions Panel.
+          <strong>PROTECTED BACKUP CUSTODY:</strong> Upload your protected <code id="expectedBackupNameLabel">parental_root_private_key-&lt;domain&gt;-&lt;fp8&gt;-downloaded.py</code> file below (or use Air-Gapped Method A). The uploaded copy is held <strong>ONLY in server RAM</strong> and zeroized on Finish or after 450 seconds; Certbot will never scrub a <code>*-downloaded.py</code> backup.
         </div>
         <div class="row">
           <input type="file" id="parentPyFileInput" accept=".py" />
@@ -675,9 +675,11 @@ export function renderWizardHtml(options: {
         <p class="sub">When IPFS Lock is enabled, sign the next epoch anchor offline on your USB laptop: <code>python3 parental_root_private_key.py successor --current elysiumx2-anchor.json --validity-days 90 --ep-sha3 &lt;new_ep_sha3&gt;</code>, then paste the canonical JSON below.</p>
         <textarea id="ipfsSuccessorInput" placeholder='{"payload":{"epoch":2,"prev_cid":"bafk...","domain":"..."}, "ecdsa_sig_b64":"...", "mldsa65_sig_b64":"..."}'></textarea>
         <div class="row" style="margin-top:8px;">
-          <button class="btn green" type="button" onclick="applyIpfsSuccessorAnchor()">Verify &amp; Apply Successor IPFS Anchor</button>
+          <button class="btn green" type="button" onclick="applyIpfsSuccessorAnchor()">Gate A: Verify &amp; Stage Successor IPFS Anchor</button>
+          <button class="btn" type="button" id="promoteStagedBtn" onclick="promoteStagedCutover()">Gate B: Verify DNS &amp; Promote Staged Cutover Live</button>
         </div>
         <div id="ipfsSuccessorResult" class="code-box hidden" style="margin-top:8px; white-space:pre-wrap;"></div>
+        <div id="promoteStagedResult" class="alert hidden" style="margin-top:8px; white-space:pre-wrap;"></div>
       </div>
     </section>
 
@@ -1380,15 +1382,33 @@ function onAutoCopyToggle() {
 }
 
 let expectedBundleSha256 = "";
+let expectedBundleFilename = "";
 let verifiedBundleSha256 = "";
+let verifiedBundleFilename = "";
+
+function showDownloadCustodyModal() {
+  const m = document.getElementById("downloadCustodyModal");
+  const fn = document.getElementById("downloadCustodyFilename");
+  if (fn) fn.textContent = expectedBundleFilename || "parental_root_private_key-downloaded.py";
+  if (m) { m.classList.remove("hidden"); m.style.display = "flex"; }
+}
+
+function closeDownloadCustodyModal() {
+  const m = document.getElementById("downloadCustodyModal");
+  if (m) { m.classList.add("hidden"); m.style.display = "none"; }
+}
 
 function populateParentBundleControls(d) {
   const dl = document.getElementById("downloadBundleBtn");
+  const dlFilename = d.downloadedFilename || d.bundleFilename || "parental_root_private_key.py";
   dl.href = "/api/download-parent";
-  dl.setAttribute("download", d.bundleFilename || "parental_root_private_key.py");
+  dl.setAttribute("download", dlFilename);
+  dl.onclick = function () { showDownloadCustodyModal(); };
+  expectedBundleFilename = dlFilename;
   expectedBundleSha256 = (d.bundleSha256 || "").toLowerCase();
   verifiedBundleSha256 = "";
-  document.getElementById("bundleShaBadge").textContent = "SHA-256: " + (d.bundleSha256 || "unknown");
+  verifiedBundleFilename = "";
+  document.getElementById("bundleShaBadge").textContent = "Protected Filename: " + dlFilename + " | SHA-256: " + (d.bundleSha256 || "unknown");
   const expEl = document.getElementById("bundleExpiryBadge");
   if (expEl) expEl.textContent = "Delegation Expires: " + (d.expiresAt || "see delegation");
   currentBundleContent = d.bundleContent || "";
@@ -1399,7 +1419,8 @@ function populateParentBundleControls(d) {
 }
 
 function updateConfirmScrubState() {
-  const ok = Boolean(verifiedBundleSha256 && verifiedBundleSha256 === expectedBundleSha256);
+  const nameOk = !expectedBundleFilename || verifiedBundleFilename === expectedBundleFilename;
+  const ok = Boolean(verifiedBundleSha256 && verifiedBundleSha256 === expectedBundleSha256 && nameOk);
   const chk = document.getElementById("confirmShredCheck");
   const btn = document.getElementById("confirmShredBtn");
   if (chk) chk.disabled = !ok;
@@ -1414,17 +1435,26 @@ async function verifyDownloadedBundleFile(inputEl) {
     const buf = await file.arrayBuffer();
     const digest = await crypto.subtle.digest("SHA-256", buf);
     const hexSha = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
-    if (hexSha === expectedBundleSha256) {
+    const nameMatches = !expectedBundleFilename || file.name === expectedBundleFilename;
+    if (hexSha === expectedBundleSha256 && nameMatches) {
       verifiedBundleSha256 = hexSha;
-      statusEl.textContent = "VERIFIED: Local file SHA-256 matches (" + hexSha.slice(0, 16) + "...). You may now confirm early scrub.";
+      verifiedBundleFilename = file.name;
+      statusEl.textContent = "VERIFIED: Protected filename (" + file.name + ") and SHA-256 (" + hexSha.slice(0, 16) + "...) both match. You may now confirm scrub.";
       statusEl.style.color = "#4ade80";
+    } else if (!nameMatches) {
+      verifiedBundleSha256 = "";
+      verifiedBundleFilename = "";
+      statusEl.textContent = "FILENAME MISMATCH: Do not rename the downloaded file. Expected " + expectedBundleFilename + " but got " + file.name + ". Nothing was deleted.";
+      statusEl.style.color = "#f87171";
     } else {
       verifiedBundleSha256 = "";
+      verifiedBundleFilename = "";
       statusEl.textContent = "MISMATCH: Selected file SHA-256 (" + hexSha.slice(0, 16) + "...) does NOT match the parent .py bundle. Nothing was deleted; re-download the file above.";
       statusEl.style.color = "#f87171";
     }
   } catch (err) {
     verifiedBundleSha256 = "";
+    verifiedBundleFilename = "";
     statusEl.textContent = "Verification error: " + err.message;
   }
   updateConfirmScrubState();
@@ -1449,7 +1479,7 @@ async function confirmAndScrub() {
   try {
     const res = await api("/api/confirm-scrub", {
       method: "POST",
-      body: JSON.stringify({ confirmed: true, verifiedSha256: verifiedBundleSha256 }),
+      body: JSON.stringify({ confirmed: true, verifiedFilename: verifiedBundleFilename || expectedBundleFilename, verifiedSha256: verifiedBundleSha256 }),
     });
     sessionFinished = true;
     if (scrubInterval) clearInterval(scrubInterval);
@@ -1642,6 +1672,25 @@ function startModifyTimer() {
   }, 1000);
 }
 
+
+async function promoteStagedCutover() {
+  const box = document.getElementById("promoteStagedResult");
+  box.className = "alert";
+  box.textContent = "Verifying Gate B DNS propagation and promoting staged cutover live...";
+  box.classList.remove("hidden");
+  try {
+    const res = await api("/api/modify/promote-staged", {
+      method: "POST",
+      body: JSON.stringify({ verifyDns: true }),
+    });
+    box.className = "alert ok";
+    box.textContent = res.message + " (epoch=" + (res.epoch || "n/a") + ", ep_sha3=" + (res.epSha3 || "n/a") + ")";
+  } catch (err) {
+    box.className = "alert err";
+    box.textContent = err.message;
+  }
+}
+
 async function applyIpfsSuccessorAnchor() {
   const raw = document.getElementById("ipfsSuccessorInput").value.trim();
   const out = document.getElementById("ipfsSuccessorResult");
@@ -1719,9 +1768,22 @@ setInterval(() => {
     } else {
       const ex = discoveryData.existingInstall;
       document.getElementById("modifyDomainBadge").textContent = "Domain: " + (ex.domain || "unknown");
+      if (ex.expectedBackupFilename) {
+        const lbl = document.getElementById("expectedBackupNameLabel");
+        if (lbl) lbl.textContent = ex.expectedBackupFilename;
+      }
       document.getElementById("existingCertSummary").textContent = JSON.stringify({
         domain: ex.domain,
-        expires_at: ex.expiresAt,
+        expected_backup_filename: ex.expectedBackupFilename || null,
+        kem_suite: ex.kemSuite || null,
+        transport: ex.transport || null,
+        leaf_cert: ex.leafCert || null,
+        renewal: ex.renewal || null,
+        taproot_merge: ex.taprootMerge || { enabled: false },
+        ipfs_lock: ex.ipfsLock || { enabled: false },
+        port_shield: ex.portShield || { enabled: false },
+        staged_cutover: ex.stagedCutover || { pending: false },
+        delegation_expires_at: ex.expiresAt,
         endpoint_firewall: ex.endpointFirewall,
         dns_anchor: ex.dnsAnchorRecord,
       }, null, 2);
@@ -1739,6 +1801,29 @@ setInterval(() => {
 })();
 </script>
 ${renderGuiHelpDrawer()}
+
+  <!-- Protected Backup Filename Modal Pop-Up (triggered immediately on Download click) -->
+  <div id="downloadCustodyModal" class="hidden" style="position:fixed;inset:0;z-index:9999;background:rgba(6,10,20,0.82);display:none;align-items:center;justify-content:center;padding:20px;">
+    <div class="card" style="max-width:560px;width:100%;border:2px solid #f59e0b;background:#0f172a;">
+      <h2 style="color:#fbbf24;margin-top:0;">DO NOT RENAME THIS FILE AFTER DOWNLOAD</h2>
+      <p class="sub" style="color:#e2e8f0;line-height:1.5;">
+        Your Tier-1 Parent Root key is being downloaded automatically as:<br />
+        <code id="downloadCustodyFilename" style="color:#4ade80;font-size:13px;">parental_root_private_key-...-downloaded.py</code>
+      </p>
+      <div class="alert warn" style="margin:12px 0;">
+        <strong>Why you must keep this exact filename:</strong>
+        <ul style="margin:6px 0 0 18px;padding:0;">
+          <li>Its <code>-downloaded.py</code> suffix marks it as a <strong>protected backup</strong> that no Certbot scrub or shred function will ever overwrite or delete.</li>
+          <li>Certbot requires <strong>both this exact filename and its SHA-256 checksum</strong> before scrubbing the server's temporary RAM copy.</li>
+          <li>Move this file offline (e.g. encrypted USB / air-gapped machine) and never rename it.</li>
+        </ul>
+      </div>
+      <div class="row" style="justify-content:flex-end;">
+        <button class="btn green" type="button" onclick="closeDownloadCustodyModal()">I Understand — Keep Exact Filename</button>
+      </div>
+    </div>
+  </div>
+
 </body>
 </html>`;
 }

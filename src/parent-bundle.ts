@@ -13,8 +13,10 @@ import {
 
 export interface ParentBundleResult {
   filename: string;
+  downloadedFilename?: string;
   filePath: string;
   content: string;
+  contentBuffer?: Buffer;
   sha256: string;
   shortId: string;
   parentPublicSpkiBase64: string;
@@ -28,8 +30,45 @@ export interface ParentBundleResult {
  * Overwrites file contents with zeros, random bytes, 0xFF, and zeros with fsync,
  * truncates to 0 bytes, and unlinks the file.
  */
+
+/**
+ * Hard scrub-exclusion guard: returns true for any protected downloaded backup file
+ * matching `*-downloaded.py`. NO Certbot scrub or shred routine may overwrite or delete it.
+ */
+export function isProtectedBackupFilename(filePath: string): boolean {
+  if (!filePath || typeof filePath !== "string") return false;
+  return path.basename(filePath).toLowerCase().endsWith("-downloaded.py");
+}
+
+/**
+ * Format the unique custody-stamped download filename assigned automatically on download:
+ *   parental_root_private_key-<safeDomain>-<fp8>-downloaded.py
+ */
+export function formatDownloadedParentFilename(domain: string, fingerprintHex: string): string {
+  const safeDomain = sanitizeDomainForFilename(domain);
+  const cleanHex = String(fingerprintHex ?? "").toLowerCase().replace(/[^a-f0-9]/g, "");
+  const fp8 = (cleanHex.slice(0, 8) || "00000000").padEnd(8, "0");
+  return `parental_root_private_key-${safeDomain}-${fp8}-downloaded.py`;
+}
+
+/**
+ * Zeroize any in-memory parent bundle buffers and shred ephemeral non-protected files.
+ * Refuses to touch any file matching `*-downloaded.py`.
+ */
+export function zeroizeParentBundle(bundle: ParentBundleResult | null | undefined): void {
+  if (!bundle) return;
+  if (bundle.contentBuffer) {
+    bundle.contentBuffer.fill(0);
+  }
+  if (bundle.filePath && !isProtectedBackupFilename(bundle.filePath)) {
+    shredFile(bundle.filePath, 3);
+  }
+  bundle.content = "";
+  bundle.parentKeyPem = "";
+}
+
 export function shredFile(filePath: string, passes = 3): boolean {
-  if (!filePath || !fs.existsSync(filePath)) return false;
+  if (!filePath || isProtectedBackupFilename(filePath) || !fs.existsSync(filePath)) return false;
   let fd: number | null = null;
   try {
     const stat = fs.statSync(filePath);
@@ -109,6 +148,7 @@ export function generateParentBundle(input: {
   endpointFirewall?: EndpointFirewallPolicy;
   outputDir: string;
   existingParentKeyPem?: string;
+  inMemory?: boolean;
 }): ParentBundleResult {
   const keyPair = input.existingParentKeyPem
     ? (() => {
@@ -389,15 +429,22 @@ if __name__ == "__main__":
     main()
 `;
 
-  fs.mkdirSync(input.outputDir, { recursive: true, mode: 0o700 });
-  const filePath = path.join(input.outputDir, filename);
-  fs.writeFileSync(filePath, pyContent, { mode: 0o600 });
+  let filePath = "";
+  if (!input.inMemory) {
+    fs.mkdirSync(input.outputDir, { recursive: true, mode: 0o700 });
+    filePath = path.join(input.outputDir, filename);
+    fs.writeFileSync(filePath, pyContent, { mode: 0o600 });
+  }
+  const contentBuffer = Buffer.from(pyContent, "utf8");
+  const downloadedFilename = formatDownloadedParentFilename(input.rootDomain, shortId);
   const sha256 = crypto.createHash("sha256").update(pyContent, "utf8").digest("hex");
 
   return {
     filename,
+    downloadedFilename,
     filePath,
     content: pyContent,
+    contentBuffer,
     sha256,
     shortId,
     parentPublicSpkiBase64,
@@ -486,7 +533,7 @@ export function searchParentBundles(searchDirs: string[]): string[] {
       continue;
     }
     for (const entry of entries) {
-      if (entry.isFile() && (/^elysiumx2-parent-.+\.py$/.test(entry.name) || entry.name === "parental_root_private_key.py")) {
+      if (entry.isFile() && (/^elysiumx2-parent-.+\.py$/.test(entry.name) || entry.name === "parental_root_private_key.py" || /^parental_root_private_key.*-downloaded\.py$/i.test(entry.name))) {
         const full = path.resolve(dir, entry.name);
         if (!seen.has(full)) {
           seen.add(full);

@@ -10,7 +10,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { hex, toBase64 } from "./bytes.js";
-import { generateParentBundle, type ParentBundleResult } from "./parent-bundle.js";
+import { formatDownloadedParentFilename, generateParentBundle, type ParentBundleResult } from "./parent-bundle.js";
 import type { EndpointFirewallPolicy } from "./delegation.js";
 import { PARENTAL_ROOT_PY_APPENDIX } from "./parental-python-appendix.js";
 import {
@@ -74,10 +74,17 @@ export function buildParentalRootBundleContent(
     "HYBRID_PARENT_METADATA = json.loads(r'''" + JSON.stringify(hybridMeta, null, 2) + "''')\n" +
     "PARENT_METADATA.update(HYBRID_PARENT_METADATA)\n";
   const banner =
-    "\n# OFFLINE CUSTODY: this file MUST be named parental_root_private_key.py and stored offline (USB / air-gapped).\n" +
-    "# If the IPFS Cybersecurity Lock is enabled and this file is lost, the domain stays locked to this\n" +
-    "# Parent Root until the anchor expires_at passes. Commands: info | sign | anchor-info | sign-anchor |\n" +
-    "# successor --current <anchor.json> --validity-days <1..730> [--ep-sha3 <hex>] [--child-pub-fp <hex>] | verify-anchor --in <anchor.json>\n";
+    "\n# ======================================================================================\n" +
+    "# OFFLINE CUSTODY WARNING: DO NOT RENAME THIS `*-downloaded.py` FILE!\n" +
+    "# Its `-downloaded.py` suffix marks it as a protected backup that Certbot will NEVER scrub,\n" +
+    "# and Certbot verifies this exact filename + SHA-256 to confirm custody handover.\n" +
+    "# Keep this file offline / air-gapped (e.g. encrypted USB drive).\n" +
+    "#\n" +
+    "# IPFS-FIRST CUTOVER WARNING: When changing IPs, ports, or domains on an IPFS-locked site,\n" +
+    "# NEVER activate live or update DNS before pinning the signed successor anchor to IPFS first.\n" +
+    "# Use `stage-cutover` to sign a matched pair (staged delegation + epoch+1 IPFS successor).\n" +
+    "# Commands: info | sign | anchor-info | sign-anchor | successor | stage-cutover | verify-anchor\n" +
+    "# ======================================================================================\n";
   return base + banner + secrets + PARENTAL_ROOT_PY_APPENDIX;
 }
 
@@ -88,32 +95,43 @@ export function generateParentalRootBundle(input: {
   hybridParent: HybridParentRoot;
   custody: IpfsLockCustodyInfo;
   existingParentKeyPem?: string;
+  inMemory?: boolean;
 }): ParentalRootBundleResult {
   const legacy = generateParentBundle({
     rootDomain: input.rootDomain,
     endpointFirewall: input.endpointFirewall,
     outputDir: input.outputDir,
     existingParentKeyPem: input.existingParentKeyPem,
+    inMemory: input.inMemory,
   });
   const content = buildParentalRootBundleContent(legacy.content, input.hybridParent, input.custody);
-  const filePath = path.join(input.outputDir, PARENTAL_ROOT_FILENAME);
-  fs.writeFileSync(filePath, content, { mode: 0o600 });
-  if (path.resolve(legacy.filePath) !== path.resolve(filePath)) {
-    // Remove the legacy-named copy so only parental_root_private_key.py exists in the ephemeral dir.
-    try {
-      fs.unlinkSync(legacy.filePath);
-    } catch {
-      // ignore
+  const contentBuffer = Buffer.from(content, "utf8");
+  const hybridParentPubFp = parentPubFingerprint(input.hybridParent.ecdsaPublic);
+  const downloadedFilename = formatDownloadedParentFilename(input.rootDomain, hybridParentPubFp);
+  let filePath = "";
+  if (!input.inMemory) {
+    fs.mkdirSync(input.outputDir, { recursive: true, mode: 0o700 });
+    filePath = path.join(input.outputDir, PARENTAL_ROOT_FILENAME);
+    fs.writeFileSync(filePath, content, { mode: 0o600 });
+    if (legacy.filePath && path.resolve(legacy.filePath) !== path.resolve(filePath)) {
+      try {
+        fs.unlinkSync(legacy.filePath);
+      } catch {
+        // ignore
+      }
     }
   }
+  if (legacy.contentBuffer) legacy.contentBuffer.fill(0);
   return {
     ...legacy,
     filename: PARENTAL_ROOT_FILENAME,
+    downloadedFilename,
     filePath,
     content,
+    contentBuffer,
     sha256: crypto.createHash("sha256").update(content, "utf8").digest("hex"),
     hybridParentPubB64: toBase64(input.hybridParent.ecdsaPublic),
-    hybridParentPubFp: parentPubFingerprint(input.hybridParent.ecdsaPublic),
+    hybridParentPubFp,
     hybridParentMldsaPubB64: toBase64(input.hybridParent.mldsaPublic),
   };
 }

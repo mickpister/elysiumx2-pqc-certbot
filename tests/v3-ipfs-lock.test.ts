@@ -482,13 +482,13 @@ describe("8-phase wizard flow (Gate 1 pre-keygen, IPFS lock, disclaimer)", () =>
 
       const dlParent = await wizardRequest(wizard.port, "/api/download-parent", { token: wizard.token });
       expect(dlParent.status).toBe(200);
-      expect(String(dlParent.headers["content-disposition"])).toContain("parental_root_private_key.py");
+      expect(String(dlParent.headers["content-disposition"])).toMatch(/parental_root_private_key-.*-downloaded\.py/);
       expect(dlParent.body).toContain("PARENT_MLDSA65_SEED_B64");
 
       await post("/api/start-scrub-timer");
       const badConf = await post("/api/confirm-scrub", { confirmed: true });
       expect(badConf.status).toBe(400);
-      const conf = await post("/api/confirm-scrub", { confirmed: true, verifiedSha256: act.data.bundleSha256 });
+      const conf = await post("/api/confirm-scrub", { confirmed: true, verifiedFilename: act.data.downloadedFilename, verifiedSha256: act.data.bundleSha256 });
       expect(conf.status).toBe(200);
       await new Promise((r) => setTimeout(r, 200));
       expect(wizard.isClosed()).toBe(true);

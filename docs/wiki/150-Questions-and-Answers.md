@@ -653,7 +653,7 @@ Let's Encrypt can only issue certificates for public domain names it can reach. 
 
 ### B6. Will the certificate be renewed?
 
-Yes. Let's Encrypt certificates last 90 days. ElysiumX² Certbot checks the expiry date and treats the certificate as due for renewal when 30 days or fewer remain, which is around day 60. That keeps renewals timely without asking Let's Encrypt too often. You can check yourself with `elysiumx2-pqc-certbot renew-check --cert <fullchain.pem>`.
+Yes. Let's Encrypt certificates last 90 days. ElysiumX² Certbot runs a daily check and computes a lifetime-synchronized renewal window: **14 days** before expiry for 90-day certificates, **30 days** for 180-day certificates, and **45 days** for 365-day+ certificates. When a renewal runs, it atomically refreshes `leaf-cert.pem`, reloads the active web server (`nginx`, `apache2`, `httpd`, `caddy`, `haproxy`) and `elysiumx2-pqc.service`, and sends server alerts (`/var/log/elysiumx2-pqc/renewal-alerts.log`, syslog/journald, and local `sendmail`/`mail`) stating whether offline `*-downloaded.py` parent signing is needed. You can check yourself with `elysiumx2-pqc-certbot renew-check --cert <fullchain.pem>`.
 
 ### B7. What does the ElysiumX² post-quantum wrapper do on top of the real TLS certificate?
 

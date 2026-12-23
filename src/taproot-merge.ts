@@ -578,3 +578,87 @@ export function findTaprootMergeForCert(certPath: string, stateDir?: string): { 
   }
   return null;
 }
+
+export interface TaprootCoherenceResult {
+  ok: boolean;
+  present: boolean;
+  metadata?: TaprootMergeMetadata;
+  metadataFile?: string;
+  reason?: string;
+}
+
+/**
+ * Pre-activation coherence gate: verifies that taproot-merge.json's bound PQC hashes match
+ * the final server-keyring.json public keys so browsers never see a "taproot PQC key mismatch".
+ */
+export function checkTaprootKeyringCoherence(
+  stateDir: string,
+  keyring: { mlDsaPublic: Uint8Array; mlKemPublic: Uint8Array },
+  certPath?: string,
+): TaprootCoherenceResult {
+  const found = certPath
+    ? findTaprootMergeForCert(certPath, stateDir)
+    : (() => {
+        const f = path.join(stateDir, TAPROOT_MERGE_FILENAME);
+        const m = readTaprootMergeMetadata(f);
+        return m ? { metadata: m, file: f } : null;
+      })();
+  if (!found) {
+    return { ok: true, present: false };
+  }
+  const actualDsa = crypto.createHash("sha256").update(keyring.mlDsaPublic).digest("hex").toLowerCase();
+  const actualKem = crypto.createHash("sha256").update(keyring.mlKemPublic).digest("hex").toLowerCase();
+  const expectedDsa = String(found.metadata.pqc_mldsa65_pub_sha256 ?? "").toLowerCase();
+  const expectedKem = String(found.metadata.pqc_mlkem768_pub_sha256 ?? "").toLowerCase();
+  if (actualDsa !== expectedDsa || actualKem !== expectedKem) {
+    return {
+      ok: false,
+      present: true,
+      metadata: found.metadata,
+      metadataFile: found.file,
+      reason:
+        "taproot PQC key mismatch: taproot-merge.json (" +
+        found.file +
+        ") hashes do not match server-keyring.json (ML-DSA-65 " +
+        (actualDsa === expectedDsa ? "match" : "MISMATCH") +
+        ", ML-KEM " +
+        (actualKem === expectedKem ? "match" : "MISMATCH") +
+        "). Re-issue the Taproot leaf certificate with the same KEM suite before activating.",
+    };
+  }
+  return { ok: true, present: true, metadata: found.metadata, metadataFile: found.file };
+}
+
+/**
+ * Warn if Taproot's bound domain or IP differs from signed subdomains (e.g. www.) or bound firewall IPs.
+ */
+export function checkTaprootSubdomainBindingWarnings(
+  metadata: TaprootMergeMetadata,
+  allowedHosts: string[],
+  boundIps: string[],
+): string[] {
+  const warnings: string[] = [];
+  const boundDomain = String(metadata.bound_domain ?? "").trim().toLowerCase().replace(/\.$/, "");
+  const extraHosts = allowedHosts
+    .map((h) => h.trim().toLowerCase().replace(/\.$/, ""))
+    .filter((h) => h && h !== boundDomain);
+  if (extraHosts.length > 0) {
+    warnings.push(
+      `Taproot merge binds strictly to domain "${boundDomain}", but the Endpoint Firewall also authorizes additional hostname(s): ${extraHosts.join(", ")}. Visitors connecting via those hostnames will see a Taproot domain-binding mismatch unless each hostname has its own Taproot leaf certificate.`,
+    );
+  }
+  const boundV4 = String(metadata.bound_ipv4 ?? "").trim();
+  const boundV6 = String(metadata.bound_ipv6 ?? "").trim().toLowerCase();
+  const normIps = boundIps.map((ip) => ip.trim().toLowerCase()).filter((ip) => ip && !ip.includes("/"));
+  if (boundV4 && normIps.length > 0 && !normIps.includes(boundV4.toLowerCase())) {
+    warnings.push(
+      `Taproot merge binds to IPv4 "${boundV4}", which is not in the Endpoint Firewall bound IPs (${normIps.join(", ")}).`,
+    );
+  }
+  if (boundV6 && normIps.length > 0 && !normIps.includes(boundV6)) {
+    warnings.push(
+      `Taproot merge binds to IPv6 "${boundV6}", which is not in the Endpoint Firewall bound IPs (${normIps.join(", ")}).`,
+    );
+  }
+  return warnings;
+}

@@ -9,7 +9,7 @@ import {
   parsePortList,
 } from "./discover.js";
 import { normalizeEndpointFirewallPolicy, type EndpointFirewallPolicy } from "./delegation.js";
-import { generateWrapArtifacts } from "./systemd.js";
+import { generateWrapArtifacts, provisionServiceUser } from "./systemd.js";
 import { startWizardDaemon } from "./wizard.js";
 import { startWrapperServer, verifyWrapperEndpoint, type WrapperConfig } from "./wrapper.js";
 import type { AeadSuite, KemSuite } from "./crypto.js";
@@ -351,6 +351,19 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === "provision-user") {
+    const stateDir = typeof flags["state-dir"] === "string" ? flags["state-dir"] : "/etc/elysiumx2-pqc";
+    const serviceUser = typeof flags["service-user"] === "string" ? flags["service-user"] : undefined;
+    const res = provisionServiceUser({ stateDir, serviceUser });
+    if (flags.json === true) console.log(JSON.stringify(res, null, 2));
+    else {
+      console.log("Provisioned service user: " + res.serviceUser + ":" + res.serviceGroup);
+      console.log("  Chowned paths: " + (res.chownedPaths.join(", ") || "none"));
+      for (const w of res.warnings) console.warn("  Warning: " + w);
+    }
+    return;
+  }
+
   if (command === "issue-public" || command === "renew-check" || command === "renew-public") {
     const json = flags.json === true;
     if (command === "renew-check") {
@@ -360,7 +373,7 @@ async function main(): Promise<void> {
         process.exitCode = 1;
         return;
       }
-      const days = typeof flags["renew-before-days"] === "string" ? Number(flags["renew-before-days"]) : 30;
+      const days = typeof flags["renew-before-days"] === "string" ? Number(flags["renew-before-days"]) : undefined;
       try {
         const r = checkLeafCertRenewal(cert, days);
         if (json) console.log(JSON.stringify(r, null, 2));
@@ -370,7 +383,7 @@ async function main(): Promise<void> {
           console.log("Issuer:           " + r.issuer);
           console.log("Valid until:      " + r.validTo);
           console.log("Days remaining:   " + r.daysRemaining);
-          console.log("Renewal due:      " + (r.renewalDue ? "YES (renew now, at or after day 60 of a 90-day certificate)" : "no"));
+          console.log("Renewal due:      " + (r.renewalDue ? "YES (within " + r.renewBeforeDays + "-day renewal window of " + r.validityDays + "-day certificate)" : "no (window: " + r.renewBeforeDays + "d before expiry)"));
         }
         if (r.renewalDue && flags["exit-code"]) process.exitCode = 2;
       } catch (err) {
@@ -384,6 +397,8 @@ async function main(): Promise<void> {
       const certBase = typeof flags["cert-dir"] === "string" ? flags["cert-dir"] : path.join(stateDir, "certs");
       const results = await renewNativeCertificatesIfDue({
         certBase,
+        stateDir,
+        reloadWebServer: flags["no-reload"] !== true,
         renewBeforeDays: typeof flags["renew-before-days"] === "string" ? Number(flags["renew-before-days"]) : undefined,
         force: flags.force === true,
       });
@@ -429,6 +444,7 @@ async function main(): Promise<void> {
       agreeTos: flags["agree-tos"] === true,
       execute: flags["dry-run"] !== true,
       root: rootDir,
+      stateDir,
       certDir: typeof flags["cert-dir"] === "string" ? flags["cert-dir"] : path.join(stateDir, "certs"),
       certDirLogical: typeof flags["cert-dir"] === "string" ? flags["cert-dir"] : path.join(stateDir, "certs"),
       accountDir: path.join(stateDir, "account") + (staging ? "/staging" : ""),
@@ -441,7 +457,7 @@ async function main(): Promise<void> {
       console.log("  Certificate: " + r.certPath);
       console.log("  Private key: " + r.keyPath + " (0600)");
       console.log("  Issuer:      " + r.issuer);
-      console.log("  Valid until: " + r.validTo + " (renew around day 60)");
+      console.log("  Valid until: " + r.validTo + " (synchronized renewal window: " + (r.renewal?.renewBeforeDays ?? 14) + " days before expiry)");
       console.log("  Domain check: " + r.challengeMode);
       if (r.taprootMerge) {
         console.log("  Taproot-style single-key merge (ELYSIUMX2-MERGE-V1): Let's Encrypt signed Q_merged; base key d0 burned");

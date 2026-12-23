@@ -115,7 +115,7 @@ sudo elysiumx2-pqc-certbot issue-public --domain example.com --agree-tos [--san 
 
 ### `renew-check`
 
-Shows how many days a certificate has left and whether renewal is due. The default is 30 days before expiry, which is day 60 of a 90-day Let's Encrypt certificate.
+Shows how many days a certificate has left and whether renewal is due using a lifetime-synchronized window (**14 days** before expiry on 90-day Let's Encrypt certificates, **30 days** on 180-day, **45 days** on 365-day+).
 
 ```bash
 elysiumx2-pqc-certbot renew-check --cert /etc/elysiumx2-pqc/certs/example.com/fullchain.pem [--renew-before-days 30] [--json] [--exit-code]
@@ -130,7 +130,7 @@ Explains what happens when a server has **no existing TLS certificate**, and how
 - **Distro detection:** `/etc/os-release` is parsed to classify `debian-ubuntu` (apt), `rhel-fedora` (dnf / yum: RHEL, Rocky, AlmaLinux, CentOS, Fedora, Oracle Linux), `suse` (zypper), `arch` (pacman), `alpine` (apk) or `other`.
 - **Certificate scan:** `/etc/letsencrypt/live/<domain>/`, `/etc/ssl/certs/` + `/etc/ssl/private/`, `/etc/pki/tls/certs/` + `/etc/pki/tls/private/`, `/etc/nginx/ssl/`, `/etc/apache2/ssl/`, `/etc/httpd/ssl/`, Caddy storage, `/etc/elysiumx2-pqc/tls/<domain>/`, plus Nginx `ssl_certificate` and Apache / httpd `SSLCertificateFile` directives.
 - **Wizard panel:** when nothing is found for the domain, Screen 2 shows **"No Existing TLS Certificate Detected"** with:
-  1. **Free Publicly Trusted ECDSA P-384 + ElysiumX² PQC Wrap** (built-in ElysiumX² native free public-CA issuance (Let's Encrypt); no external `certbot` package needed; Let's Encrypt free HTTP-01 domain verification via webroot or the built-in port 80 responder; requires agreeing to the Let's Encrypt Terms of Service; optional staging / dry-run; automatic renewal around day 60).
+  1. **Free Publicly Trusted ECDSA P-384 + ElysiumX² PQC Wrap** (built-in ElysiumX² native free public-CA issuance (Let's Encrypt); no external `certbot` package needed; Let's Encrypt free HTTP-01 domain verification via webroot or the built-in port 80 responder; requires agreeing to the Let's Encrypt Terms of Service; optional staging / dry-run; automatic renewal 14 days before expiry with web server + wrapper reload and server mail/syslog alerts).
   2. **Standalone Self-Signed ECDSA P-384 + ElysiumX² PQC Wrap** (offline / localhost / LAN-only fallback; local, instant, 365 days by default, 730 maximum).
 - **Public issuance output:** `<state-dir>/certs/<domain>/fullchain.pem` and `privkey.pem` (private key `0600`), by default `/etc/elysiumx2-pqc/certs/<domain>/`. The Let's Encrypt account key is kept in `<state-dir>/account/letsencrypt-account.pem` (`0600`).
 - **Standalone output:** `<state-dir>/tls/<domain>/fullchain.pem` and `privkey.pem` (private key `0600`), by default `/etc/elysiumx2-pqc/tls/<domain>/`.
@@ -213,7 +213,9 @@ Click **"? Help & Plain-English Guide"** at the bottom-right of the wizard.
 | `child-delegation.json` | Parent-signed Tier-2 child delegation with the endpoint firewall policy. |
 | `server-keyring.json` | Tier-2 child keys used by the runtime (no parent key). |
 | `dns-anchor.txt` | DNS TXT anchor value(s) to publish. |
-| `elysiumx2-pqc-wrapper.service` | Hardened systemd unit (`DynamicUser=yes`). |
+| `elysiumx2-pqc-wrapper.service` | Hardened systemd unit (`User=elysiumx2-pqc`, `Group=elysiumx2-pqc`, `SupplementaryGroups=` for web server, `ReadWritePaths=` incl. `/var/log/elysiumx2-pqc`). |
+| `elysiumx2-pqc.sysusers.conf` | Systemd `sysusers.d` drop-in for static `elysiumx2-pqc` user/group creation. |
+| `elysiumx2-pqc.tmpfiles.conf` | Systemd `tmpfiles.d` drop-in for `stateDir` and `/var/log/elysiumx2-pqc` ownership (`0750`). |
 | `nginx-elysiumx2-pqc.conf` | Nginx reverse-proxy snippet. |
 | `apache-elysiumx2-pqc.conf` | Apache reverse-proxy snippet. |
 | `caddy-elysiumx2-pqc.conf` | Caddy reverse-proxy snippet. |
@@ -232,3 +234,10 @@ Click **"? Help & Plain-English Guide"** at the bottom-right of the wizard.
 ---
 
 Back to [Home](Home.md).
+
+### Protected Download, Staged IPFS Cutover & Provisioning Commands
+
+- `elysiumx2-pqc-certbot provision-user --state-dir /etc/elysiumx2-pqc` — Idempotently creates the `elysiumx2-pqc` system user/group and chowns `stateDir` and `/var/log/elysiumx2-pqc`.
+- `python3 parental_root_private_key-<domain>-<fp8>-downloaded.py stage-cutover --request <unsigned.json> --current <ipfs-anchor.json> --validity-days 90` — Offline air-gapped signer producing a matched `staged-child-delegation.json` + `epoch + 1` IPFS successor anchor.
+- Wizard download automatically assigns `parental_root_private_key-<domain>-<fp8>-downloaded.py`, shows a GUI modal warning not to rename it, enforces a hard scrub-exclusion guard on `*-downloaded.py`, and requires 3-part confirmation (download complete + exact filename + SHA-256) on `/api/confirm-scrub`.
+- Modify Mode auto-detects all existing certificate, Taproot (`ML-KEM-1024`), IPFS Lock, renewal, and Port Shield metadata and walks through Gate A (`/api/modify/ipfs-successor`) and Gate B (`/api/modify/promote-staged`).
