@@ -79,7 +79,7 @@ describe("Systemd unit, Nginx/Apache snippet, and wrapper config generator", () 
     expect(artifacts.systemdUnit).not.toContain("ReadOnlyPaths=");
     expect(artifacts.systemdUnit).toContain("ProtectSystem=strict");
     expect(artifacts.systemdUnit).toContain(
-      "InaccessiblePaths=/etc/letsencrypt/live /etc/letsencrypt/archive /etc/pki/tls/private /etc/ssl/private",
+      "InaccessiblePaths=-/etc/letsencrypt/live -/etc/letsencrypt/archive -/etc/pki/tls/private -/etc/ssl/private",
     );
     expect(artifacts.systemdUnit).toContain("ExecStart=/usr/bin/env elysiumx2-certbot serve --config");
 

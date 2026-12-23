@@ -31,13 +31,58 @@ export interface ParentBundleResult {
  * truncates to 0 bytes, and unlinks the file.
  */
 
+/** Default server-side upload staging folder for Modify Mode sign-in copies. */
+export const PARENT_UPLOAD_STAGING_DIR = "/tmp/elysiumx2-parent-upload";
+
 /**
  * Hard scrub-exclusion guard: returns true for any protected downloaded backup file
- * matching `*-downloaded.py`. NO Certbot scrub or shred routine may overwrite or delete it.
+ * matching `*-downloaded.py` or browser duplicate downloads like `*-downloaded (1).py`.
+ * Outside the dedicated upload staging folder, NO Certbot scrub or shred routine may overwrite or delete it.
  */
 export function isProtectedBackupFilename(filePath: string): boolean {
   if (!filePath || typeof filePath !== "string") return false;
-  return path.basename(filePath).toLowerCase().endsWith("-downloaded.py");
+  return /-downloaded(?:\s*\(\d+\))?\.py$/i.test(path.basename(filePath));
+}
+
+/**
+ * Check whether a supplied filename matches the expected `*-downloaded.py` custody filename,
+ * allowing standard browser duplicate-download suffixes such as `...-downloaded (1).py`.
+ */
+export function matchesExpectedBackupFilename(suppliedName: string, expectedName: string): boolean {
+  if (!suppliedName || !expectedName) return false;
+  const sup = path.basename(suppliedName.trim());
+  const exp = path.basename(expectedName.trim());
+  if (sup === exp) return true;
+  if (!exp.toLowerCase().endsWith(".py") || !sup.toLowerCase().endsWith(".py")) return false;
+  const expStem = exp.slice(0, -3).toLowerCase();
+  const supStem = sup.slice(0, -3).toLowerCase();
+  if (!supStem.startsWith(expStem)) return false;
+  const tail = supStem.slice(expStem.length);
+  return /^\s*\(\d+\)$/.test(tail);
+}
+
+/**
+ * Returns true strictly when filePath resides inside the dedicated upload staging directory.
+ */
+export function isInsideUploadStagingDir(
+  filePath: string,
+  uploadStagingDir: string = PARENT_UPLOAD_STAGING_DIR,
+): boolean {
+  if (!filePath || typeof filePath !== "string") return false;
+  let resolvedFile = path.resolve(filePath);
+  let resolvedDir = path.resolve(uploadStagingDir);
+  try {
+    if (fs.existsSync(resolvedFile)) resolvedFile = fs.realpathSync(resolvedFile);
+  } catch {
+    // keep path.resolve fallback
+  }
+  try {
+    if (fs.existsSync(resolvedDir)) resolvedDir = fs.realpathSync(resolvedDir);
+  } catch {
+    // keep path.resolve fallback
+  }
+  const rel = path.relative(resolvedDir, resolvedFile);
+  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
 /**
@@ -67,8 +112,21 @@ export function zeroizeParentBundle(bundle: ParentBundleResult | null | undefine
   bundle.parentKeyPem = "";
 }
 
-export function shredFile(filePath: string, passes = 3): boolean {
-  if (!filePath || isProtectedBackupFilename(filePath) || !fs.existsSync(filePath)) return false;
+export interface ShredFileOptions {
+  /** Allow shredding a *-downloaded.py copy ONLY when it resides inside the dedicated upload staging directory. */
+  allowUploadStagingDir?: boolean;
+  /** Override the upload staging directory path (defaults to PARENT_UPLOAD_STAGING_DIR). */
+  uploadStagingDir?: string;
+}
+
+export function shredFile(filePath: string, passes = 3, options?: ShredFileOptions): boolean {
+  if (!filePath || !fs.existsSync(filePath)) return false;
+  if (isProtectedBackupFilename(filePath)) {
+    const allowedStaging =
+      options?.allowUploadStagingDir === true &&
+      isInsideUploadStagingDir(filePath, options.uploadStagingDir ?? PARENT_UPLOAD_STAGING_DIR);
+    if (!allowedStaging) return false;
+  }
   let fd: number | null = null;
   try {
     const stat = fs.statSync(filePath);

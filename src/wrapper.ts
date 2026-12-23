@@ -37,11 +37,13 @@ import {
   loadOrCreateServerKeyring,
   readExistingKeyringSuite,
   signBrowserBinding,
+  signServerHandshakeFields,
   signServerWrapBinding,
   syncMac,
   tunnelAad,
   verifyBrowserBackup,
   verifyBrowserBinding,
+  verifyServerHandshakeFields,
   verifyServerWrapBinding,
   zeroizeHybridSecrets,
   type AeadSuite,
@@ -153,6 +155,12 @@ export interface DiscoveryDocument {
   /** Non-sensitive ElysiumX² Port Shield status (optional handshake rate limiter). */
   port_shield?: { enabled: boolean; max_handshakes_per_min: number };
   handshake_path: string;
+  /** N10: Advertised handshake security capabilities so clients enforce newer fields once offered. */
+  handshake_capabilities?: {
+    directional_nonces: boolean;
+    x25519_ephemeral: boolean;
+    server_hs_sig: boolean;
+  };
   tunnel_path: string;
   resync_path: string;
   zk_challenge_path: string;
@@ -174,6 +182,10 @@ export interface WrapperConfig {
   listenPort: number;
   /** Optional Unix Domain Socket path (e.g. /run/elysiumx2-pqc/wrapper.sock) for zero-TCP-port runtime. */
   socketPath?: string;
+  /** T1: Optional group name or numeric GID to chgrp the Unix socket to (e.g. www-data, nginx, apache) so the web server can connect. */
+  socketGroup?: string | number;
+  /** Optional Unix socket mode (default 0o660). */
+  socketMode?: number;
   /** Optional Endpoint-Bound Cryptographic Certificate-Firewall policy. */
   endpointFirewall?: EndpointFirewallPolicy;
   stateDir: string;
@@ -416,6 +428,30 @@ function zeroizeLiveSession(session: LiveSession, reason: string): void {
  * In zero-parent-key mode (behind Nginx/Apache), the daemon runs with zero access to the parent TLS private key,
  * serving parent-signed `child_delegation` and live Schnorr ZK-PoK proofs using only the unprivileged child keyring.
  */
+/** Resolve a Unix group name or numeric GID via /etc/group without spawning a subprocess. */
+export function resolveGroupGid(group: string | number): number | null {
+  if (typeof group === "number") {
+    return Number.isInteger(group) && group >= 0 ? group : null;
+  }
+  const trimmed = group.trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) return Number(trimmed);
+  try {
+    const content = fs.readFileSync("/etc/group", "utf8");
+    for (const line of content.split("\n")) {
+      if (!line || line.startsWith("#")) continue;
+      const parts = line.split(":");
+      if (parts.length >= 3 && parts[0] === trimmed) {
+        const gid = Number(parts[2]);
+        if (Number.isInteger(gid) && gid >= 0) return gid;
+      }
+    }
+  } catch {
+    // ignore on non-POSIX or restricted environments
+  }
+  return null;
+}
+
 export async function startWrapperServer(config: WrapperConfig): Promise<RunningWrapper> {
   const certContent = fs.readFileSync(config.certPath, "utf8");
   const leafPem = extractLeafCertPem(certContent);
@@ -467,6 +503,11 @@ export async function startWrapperServer(config: WrapperConfig): Promise<Running
     dns_anchor_zone_line: dnsAnchorRecord,
     aead_suites: ["AES-256-GCM", "ChaCha20-Poly1305"],
     handshake_path: HANDSHAKE_PATH,
+    handshake_capabilities: {
+      directional_nonces: true,
+      x25519_ephemeral: true,
+      server_hs_sig: true,
+    },
     tunnel_path: TUNNEL_PATH,
     resync_path: RESYNC_PATH,
     zk_challenge_path: ZK_CHALLENGE_PATH,
@@ -1039,6 +1080,15 @@ export async function startWrapperServer(config: WrapperConfig): Promise<Running
           }
 
           const initialSyncMac = syncMac(secrets.kSync, sid, 0, pkTls);
+          const serverHsSig = signServerHandshakeFields(keyring, {
+            sidHex,
+            pkTlsSha3Hex: pkHash,
+            aead,
+            ssTlsMode,
+            directionalNonces,
+            serverX25519PubB64,
+            window: syncWindow,
+          });
           sendJson(res, 200, {
             protocol: zkProof ? PROTOCOL_V2_ID : PROTOCOL_ID,
             state: sync.state,
@@ -1048,6 +1098,7 @@ export async function startWrapperServer(config: WrapperConfig): Promise<Running
             window: syncWindow,
             ss_tls_mode: ssTlsMode,
             sync_mac: toBase64(initialSyncMac),
+            server_hs_sig: toBase64(serverHsSig),
             ...(directionalNonces ? { directional_nonces: true } : {}),
             ...(serverX25519PubB64 ? { server_x25519_pub: serverX25519PubB64 } : {}),
             ...(zkProof ? { zk_proof: zkProof } : {}),
@@ -1146,14 +1197,44 @@ export async function startWrapperServer(config: WrapperConfig): Promise<Running
 
           let innerReq: TunnelHttpRequest;
           try {
-            innerReq = JSON.parse(decodeUtf8(plaintext!)) as TunnelHttpRequest;
-          } catch {
+            const parsed = JSON.parse(decodeUtf8(plaintext!)) as unknown;
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              throw new Error("inner HTTP request must be a JSON object");
+            }
+            const obj = parsed as Record<string, unknown>;
+            if (obj.method !== undefined && typeof obj.method !== "string") {
+              throw new Error("inner HTTP request method must be a string");
+            }
+            if (obj.path !== undefined && typeof obj.path !== "string") {
+              throw new Error("inner HTTP request path must be a string");
+            }
+            if (obj.headers !== undefined) {
+              if (!obj.headers || typeof obj.headers !== "object" || Array.isArray(obj.headers)) {
+                throw new Error("inner HTTP request headers must be an object");
+              }
+              for (const v of Object.values(obj.headers as Record<string, unknown>)) {
+                if (typeof v !== "string") {
+                  throw new Error("inner HTTP request header values must be strings");
+                }
+              }
+            }
+            if (obj.bodyBase64 !== undefined && typeof obj.bodyBase64 !== "string") {
+              throw new Error("inner HTTP request bodyBase64 must be a string");
+            }
+            if (obj.body !== undefined && typeof obj.body !== "string") {
+              throw new Error("inner HTTP request body must be a string");
+            }
+            innerReq = obj as unknown as TunnelHttpRequest;
+          } catch (err) {
             zeroizeLiveSession(session, "malformed plaintext envelope");
-            sendJson(res, 400, { error: "malformed inner HTTP request", state: "FAIL_CLOSED" });
+            sendJson(res, 400, {
+              error: err instanceof Error ? err.message : "malformed inner HTTP request",
+              state: "FAIL_CLOSED",
+            });
             return;
           }
 
-         let upstreamResp: { status: number; headers: Record<string, string>; body: Buffer };
+          let upstreamResp: { status: number; headers: Record<string, string>; body: Buffer };
           try {
             upstreamResp = await forwardPlaintextHttp(
               config.upstreamUrl,
@@ -1337,7 +1418,18 @@ export async function startWrapperServer(config: WrapperConfig): Promise<Running
       server.listen(socketPath, () => {
         server.off("error", reject);
         try {
-          fs.chmodSync(socketPath, 0o660);
+          const desiredGroup = config.socketGroup ?? process.env.ELYSIUMX2_SOCKET_GROUP;
+          if (desiredGroup !== undefined && desiredGroup !== "") {
+            const gid = resolveGroupGid(desiredGroup);
+            if (gid !== null) {
+              fs.chownSync(socketPath, -1, gid);
+            }
+          }
+        } catch {
+          // non-fatal if running unprivileged without membership in socketGroup
+        }
+        try {
+          fs.chmodSync(socketPath, config.socketMode ?? 0o660);
         } catch {
           // ignore
         }
@@ -1717,6 +1809,9 @@ export class PqcTunnelClient {
   readonly requireDelegation: boolean;
   readonly expectedDnsChildDsaSha3?: string;
   readonly socketPath?: string;
+  readonly endpointIp?: string;
+  readonly endpointHost?: string;
+  readonly endpointPort?: number;
 
   sid: Uint8Array | null = null;
   sidHex: string | null = null;
@@ -1735,6 +1830,9 @@ export class PqcTunnelClient {
       requireDelegation?: boolean;
       expectedDnsChildDsaSha3?: string;
       socketPath?: string;
+      endpointIp?: string;
+      endpointHost?: string;
+      endpointPort?: number;
     } = {},
   ) {
     this.baseUrl = baseUrl.replace(/\/+$/, "");
@@ -1745,6 +1843,9 @@ export class PqcTunnelClient {
     this.requireDelegation = options.requireDelegation ?? false;
     this.expectedDnsChildDsaSha3 = options.expectedDnsChildDsaSha3;
     this.socketPath = options.socketPath;
+    this.endpointIp = options.endpointIp;
+    this.endpointHost = options.endpointHost;
+    this.endpointPort = options.endpointPort;
   }
 
   async connect(overridePkTls?: Uint8Array): Promise<{ sidHex: string; discovery: DiscoveryDocument }> {
@@ -1843,6 +1944,9 @@ export class PqcTunnelClient {
         pk_tls_sha3_256: liveHash,
         aead: this.aead,
         ...(zkChallenge ? { zk_challenge: hex(zkChallenge) } : {}),
+        ...(this.endpointIp ? { endpoint_ip: this.endpointIp } : {}),
+        ...(this.endpointHost ? { endpoint_host: this.endpointHost } : {}),
+        ...(this.endpointPort !== undefined ? { endpoint_port: this.endpointPort } : {}),
       }),
       insecure: this.insecure,
       sidForExporter: sid,
@@ -1856,9 +1960,39 @@ export class PqcTunnelClient {
 
     const hsJson = JSON.parse(hsResp.body) as {
       sync_mac: string;
+      server_hs_sig?: string;
+      aead?: string;
+      window?: number;
+      directional_nonces?: boolean;
+      server_x25519_pub?: string;
       zk_proof?: ZkPossessionProof;
-      ss_tls_mode?: "exporter" | "pk_tls_bind";
+      ss_tls_mode?: "exporter" | "pk_tls_bind" | "x25519_ephemeral";
     };
+
+    // N10: Require and verify ML-DSA-65 server_hs_sig whenever advertised in discovery or present in reply
+    if (discovery.handshake_capabilities?.server_hs_sig || hsJson.server_hs_sig) {
+      if (!hsJson.server_hs_sig) {
+        zeroize(ssPqc);
+        throw new Error("FAIL_CLOSED: server advertised server_hs_sig capability but omitted server_hs_sig");
+      }
+      const hsSigOk = verifyServerHandshakeFields(
+        mlDsaPk,
+        {
+          sidHex,
+          pkTlsSha3Hex: liveHash,
+          aead: hsJson.aead ?? this.aead,
+          ssTlsMode: hsJson.ss_tls_mode ?? "pk_tls_bind",
+          directionalNonces: Boolean(hsJson.directional_nonces),
+          serverX25519PubB64: hsJson.server_x25519_pub,
+          window: hsJson.window ?? 64,
+        },
+        fromBase64(hsJson.server_hs_sig),
+      );
+      if (!hsSigOk) {
+        zeroize(ssPqc);
+        throw new Error("FAIL_CLOSED: server_hs_sig verification failed (possible handshake downgrade/tamper)");
+      }
+    }
 
     if (this.protocolVersion === "v2" && zkChallenge && expectedPubY) {
       if (

@@ -488,15 +488,23 @@ describe("Track 2 & 3: Staged Air-Gapped IPFS Cutover, Post-Auth Timer & Auto-De
       body: { filename: "backup-downloaded.py", content: bundle.content },
     });
     expect(up.status).toBe(200);
-    // Method B apply-action preserves active IPFS fields in printed DNS TXT!
+    // T3: Method B apply-action stages both delegation + matching epoch+1 successor anchor without clobbering live,
+    // and prints a DNS TXT with BOTH the NEW ep_sha3 and NEW ipfs_cid (epoch 3) together!
+    const liveBeforeUpload = fs.readFileSync(path.join(stateDir, "child-delegation.json"), "utf8");
     const actB = await wizardReq(modWiz2.port, "/api/modify/apply-action", {
       method: "POST",
       token: modWiz2.token,
       body: { action: "ports", boundPorts: [443, 8443] },
     });
     expect(actB.status).toBe(200);
-    expect(actB.data.dnsAnchorRecord).toContain("ipfs_cid=" + cutoverBundle.successor_cid);
-    expect(actB.data.dnsAnchorRecord).toContain("ipfs_epoch=2");
+    expect(actB.data.staged).toBe(true);
+    expect(actB.data.gateAComplete).toBe(true);
+    expect(actB.data.cid).not.toBe(cutoverBundle.successor_cid);
+    expect(actB.data.dnsAnchorRecord).toContain("ep_sha3=" + actB.data.epSha3);
+    expect(actB.data.dnsAnchorRecord).toContain("ipfs_cid=" + actB.data.cid);
+    expect(actB.data.dnsAnchorRecord).toContain("ipfs_epoch=3");
+    // Live child-delegation.json MUST remain untouched until Gate B!
+    expect(fs.readFileSync(path.join(stateDir, "child-delegation.json"), "utf8")).toBe(liveBeforeUpload);
 
     // Do NOT call /api/modify/finish -> post-auth hard timer MUST close the daemon!
     await new Promise((r) => setTimeout(r, 1400));
@@ -542,7 +550,8 @@ describe("Track 4: Systemd user provisioning, ReadWritePaths & SupplementaryGrou
     expect(res.chownedPaths).toEqual([stateDir, logDir]);
     expect(cmds).toContain("groupadd --system elysiumx2-pqc");
     expect(cmds.some((c) => c.startsWith("useradd --system"))).toBe(true);
-    expect(cmds).toContain(`chown -R elysiumx2-pqc:elysiumx2-pqc ${stateDir}`);
+    expect(cmds).toContain(`chown elysiumx2-pqc:elysiumx2-pqc ${stateDir}`);
+    expect(cmds).not.toContain(`chown -R elysiumx2-pqc:elysiumx2-pqc ${stateDir}`);
     expect(cmds).toContain(`chown -R elysiumx2-pqc:elysiumx2-pqc ${logDir}`);
   });
 });

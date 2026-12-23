@@ -523,8 +523,8 @@ export function renderWizardHtml(options: {
         <label for="verifyBundleFileInput"><strong>Step 2 — Verify Downloaded File Locally Before Scrubbing (never uploaded):</strong></label>
         <div class="row" style="margin-top:6px;">
           <input type="file" id="verifyBundleFileInput" accept=".py" onchange="verifyDownloadedBundleFile(this)" />
-          <input type="text" id="verifyBundleShaInput" placeholder="Or paste verified SHA-256 hex for headless/CLI" oninput="verifyManualBundleSha(this.value)" style="max-width:420px;" />
         </div>
+        <div class="sub" style="margin-top:4px;">Select the downloaded <code>*-downloaded.py</code> file (browser duplicates like <code>...-downloaded (1).py</code> are also accepted). For headless/CLI workflows, submit <code>verifiedFilename</code> + <code>verifiedSha256</code> to <code>POST /api/confirm-scrub</code>.</div>
         <div id="verifyBundleStatus" class="sub" style="margin-top:6px;">Select the downloaded .py file (hashed locally in your browser with SHA-256) to unlock early server scrub.</div>
       </div>
 
@@ -642,23 +642,38 @@ export function renderWizardHtml(options: {
         <input type="text" id="modHostsInput" />
       </div>
 
+      <!-- T2: Resume Pending Staged Cutover Banner (shown when staged files already exist on disk) -->
+      <div id="resumeCutoverBox" class="card hidden" style="margin-top:14px; border:1px solid #4ade80; background:var(--card-2);">
+        <h3>Resume Pending Staged Cutover (No Parent Key Needed)</h3>
+        <div id="resumeCutoverDetails" class="sub" style="margin-bottom:8px;"></div>
+        <div id="resumeCutoverDns" class="code-box hidden" style="margin-bottom:8px; white-space:pre-wrap;"></div>
+        <button class="btn green" type="button" onclick="promoteStagedCutover()">Gate B: Verify DNS &amp; Promote Staged Cutover Live</button>
+      </div>
+
       <!-- Method A: Air-Gapped -->
       <div id="methodAirgapBox" class="card" style="margin-top:14px; background:var(--card-2);">
         <h3>Method A — Air-Gapped Copy-Paste Offline Signing</h3>
         <button class="btn secondary" type="button" onclick="generateUnsignedRequest()">1. Generate Unsigned Change Request</button>
         <div id="unsignedReqBox" class="code-box hidden" style="margin-top:8px; white-space:pre-wrap;"></div>
-        <div style="margin-top:10px;">
-          <label for="signedResponseInput">2. Paste Signed Child Delegation JSON (from <code>python3 elysiumx2-parent-&lt;domain&gt;.py sign</code> on your USB laptop)</label>
-          <textarea id="signedResponseInput" placeholder='{"version":"elysiumx2-pqc-v2", ... "parent_delegation_sig":"..."}'></textarea>
+        <div class="alert" style="margin-top:10px; font-size:0.9em;">
+          <strong>Recommended (IPFS Lock active):</strong> Save the request as <code>unsigned.json</code> and run on your offline USB laptop:<br/>
+          <code>python3 parental_root_private_key-&lt;domain&gt;-&lt;fp8&gt;-downloaded.py stage-cutover --request unsigned.json --current ipfs-anchor.json --validity-days 90</code><br/>
+          Paste the <strong>entire</strong> <code>stage-cutover</code> JSON bundle below to stage both the delegation and matching successor anchor in one step.<br/>
+          <span class="sub"><strong>Older parent .py fallback (without stage-cutover):</strong> run <code>sign --in unsigned.json</code>, paste the signed delegation below, then run <code>successor --current ipfs-anchor.json --validity-days 90 --ep-sha3 &lt;new_ep_sha3&gt; --subdomains &lt;csv&gt;</code> and paste it in Gate A below.</span>
         </div>
-        <button class="btn green" type="button" style="margin-top:8px;" onclick="applyAirgapSigned()">3. Verify &amp; Apply Signed Update</button>
+        <div style="margin-top:10px;">
+          <label for="signedResponseInput">2. Paste Full <code>stage-cutover</code> Bundle JSON (or Signed Child Delegation JSON)</label>
+          <textarea id="signedResponseInput" placeholder='{"cutover_version":"elysiumx2-staged-cutover-v1","staged_child_delegation":{...},"successor_anchor_canonical":"..."}'></textarea>
+        </div>
+        <button class="btn green" type="button" style="margin-top:8px;" onclick="applyAirgapSigned()">3. Verify &amp; Stage / Apply Signed Update</button>
       </div>
 
       <!-- Method B: Upload + Auto-Shred -->
       <div id="methodUploadBox" class="card hidden" style="margin-top:14px; background:var(--card-2);">
         <h3>Method B — Temporary Parent .py Upload + Auto-Shred</h3>
         <div class="alert warn">
-          <strong>PROTECTED BACKUP CUSTODY:</strong> Upload your protected <code id="expectedBackupNameLabel">parental_root_private_key-&lt;domain&gt;-&lt;fp8&gt;-downloaded.py</code> file below (or use Air-Gapped Method A). The uploaded copy is held <strong>ONLY in server RAM</strong> and zeroized on Finish or after 450 seconds; Certbot will never scrub a <code>*-downloaded.py</code> backup.
+          <strong>CUSTODY &amp; STAGING FOLDER NOTICE:</strong> Upload your protected <code id="expectedBackupNameLabel">parental_root_private_key-&lt;domain&gt;-&lt;fp8&gt;-downloaded.py</code> file via the browser picker below (held <strong>ONLY in server RAM</strong>, never written to disk, and zeroized on Finish or after 450 seconds).<br/>
+          <strong>Important:</strong> Any copy you place inside <code>/tmp/elysiumx2-parent-upload/</code> for sign-in <strong>WILL be multi-pass shredded from disk immediately after authentication</strong> (even if named <code>*-downloaded.py</code>). Backups outside that staging folder are never deleted by Certbot.
         </div>
         <div class="row">
           <input type="file" id="parentPyFileInput" accept=".py" />
@@ -672,7 +687,7 @@ export function renderWizardHtml(options: {
 
       <div id="ipfsSuccessorBox" class="card" style="margin-top:14px; background:var(--card-2);">
         <h3>IPFS Cybersecurity Lock — Chain-of-Custody Successor Anchor (prev_cid)</h3>
-        <p class="sub">When IPFS Lock is enabled, sign the next epoch anchor offline on your USB laptop: <code>python3 parental_root_private_key.py successor --current elysiumx2-anchor.json --validity-days 90 --ep-sha3 &lt;new_ep_sha3&gt;</code>, then paste the canonical JSON below.</p>
+        <p class="sub">If you used the older two-step flow (instead of pasting a full <code>stage-cutover</code> bundle above), sign the next epoch anchor offline: <code>python3 parental_root_private_key-&lt;domain&gt;-&lt;fp8&gt;-downloaded.py successor --current ipfs-anchor.json --validity-days 90 --request unsigned.json</code>, then paste the canonical JSON below.</p>
         <textarea id="ipfsSuccessorInput" placeholder='{"payload":{"epoch":2,"prev_cid":"bafk...","domain":"..."}, "ecdsa_sig_b64":"...", "mldsa65_sig_b64":"..."}'></textarea>
         <div class="row" style="margin-top:8px;">
           <button class="btn green" type="button" onclick="applyIpfsSuccessorAnchor()">Gate A: Verify &amp; Stage Successor IPFS Anchor</button>
@@ -878,14 +893,43 @@ async function phaseCheckGate2() {
     document.getElementById("phaseGate2Status").textContent = r.gate2Passed
       ? "Gate 2 PASSED (" + r.gate2.matchedCount + "/" + r.gate2.totalResolvers + " resolvers)."
       : "Gate 2 pending: " + r.gate2.matchedCount + "/" + r.gate2.totalResolvers + " resolvers; endpoint hash " + (r.endpointFirewallMatched ? "ok" : "pending") + "; IPFS binding " + (r.ipfsBindingMatched ? "ok" : "pending") + ".";
-    if (r.gate2Passed) { document.getElementById("phaseActivateBtn").disabled = false; if (phasePoll) clearInterval(phasePoll); }
+    if (r.gate2Passed) {
+      document.getElementById("phaseActivateBtn").disabled = false;
+      if (phasePoll) clearInterval(phasePoll);
+      if (r.postGate2DeadlineSeconds) {
+        let rem = Number(r.postGate2DeadlineSeconds);
+        const stEl = document.getElementById("phaseGate2Status");
+        const baseMsg = stEl.textContent;
+        if (window.__postGate2Interval) clearInterval(window.__postGate2Interval);
+        const tick = () => {
+          stEl.textContent = baseMsg + " Activate within " + rem + "s (parent keys auto-zeroize at 0s).";
+          document.getElementById("globalTimerBadge").textContent = "Activate within " + rem + "s";
+          if (rem <= 0) clearInterval(window.__postGate2Interval);
+          rem -= 1;
+        };
+        tick();
+        window.__postGate2Interval = setInterval(tick, 1000);
+      }
+    }
   } catch (err) { document.getElementById("phaseGate2Status").textContent = err.message; }
 }
 async function phaseActivate() {
   let d;
   try { d = await api("/api/phases/activate", { method: "POST", body: "{}" }); } catch (err) { alert(err.message); return; }
   goStep(4);
-  document.getElementById("issueStatusBox").textContent = d.ok ? "Tier-2 Child Certificate issued and live self-test passed." : "Self-test reported failures.";
+  if (window.__postGate2Interval) clearInterval(window.__postGate2Interval);
+  let statusMsg = d.ok ? "Tier-2 Child Certificate issued and live self-test passed." : "Self-test reported failures.";
+  if (Array.isArray(d.taprootWarnings) && d.taprootWarnings.length > 0) {
+    statusMsg += "\\n\\nTAPROOT SUBDOMAIN WARNING (review before going live):\\n- " + d.taprootWarnings.join("\\n- ");
+    document.getElementById("issueStatusBox").className = "alert warn";
+    document.getElementById("issueStatusBox").style.whiteSpace = "pre-wrap";
+  }
+  if (d.provisionCommand) {
+    statusMsg += d.provisionResult
+      ? "\\n\\nService user provisioned: " + d.provisionResult.serviceUser + " (certs/account/tls kept root-only 0700)."
+      : "\\n\\nRequired post-write step (run as root before starting systemd): " + d.provisionCommand;
+  }
+  document.getElementById("issueStatusBox").textContent = statusMsg;
   document.getElementById("selfTestResults").innerHTML = d.selfTestChecks.map((c) => '<span class="chip">' + (c.passed ? "&#10004;" : "&#10008;") + " " + c.label + "</span>").join("");
   const sn = document.getElementById("snippetPreview");
   sn.classList.remove("hidden");
@@ -1418,8 +1462,22 @@ function populateParentBundleControls(d) {
   if (btn) btn.disabled = true;
 }
 
+function matchesExpectedBackupName(supplied, expected) {
+  if (!expected) return true;
+  if (!supplied) return false;
+  if (supplied === expected) return true;
+  if (!expected.toLowerCase().endsWith(".py") || !supplied.toLowerCase().endsWith(".py")) return false;
+  const expStem = expected.slice(0, -3).toLowerCase();
+  const supStem = supplied.slice(0, -3).toLowerCase();
+  if (!supStem.startsWith(expStem)) return false;
+  const tail = supStem.slice(expStem.length).trim();
+  if (!tail.startsWith("(") || !tail.endsWith(")")) return false;
+  const inner = tail.slice(1, -1);
+  return inner.length > 0 && inner.split("").every((c) => c >= "0" && c <= "9");
+}
+
 function updateConfirmScrubState() {
-  const nameOk = !expectedBundleFilename || verifiedBundleFilename === expectedBundleFilename;
+  const nameOk = matchesExpectedBackupName(verifiedBundleFilename, expectedBundleFilename);
   const ok = Boolean(verifiedBundleSha256 && verifiedBundleSha256 === expectedBundleSha256 && nameOk);
   const chk = document.getElementById("confirmShredCheck");
   const btn = document.getElementById("confirmShredBtn");
@@ -1435,7 +1493,7 @@ async function verifyDownloadedBundleFile(inputEl) {
     const buf = await file.arrayBuffer();
     const digest = await crypto.subtle.digest("SHA-256", buf);
     const hexSha = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
-    const nameMatches = !expectedBundleFilename || file.name === expectedBundleFilename;
+    const nameMatches = matchesExpectedBackupName(file.name, expectedBundleFilename);
     if (hexSha === expectedBundleSha256 && nameMatches) {
       verifiedBundleSha256 = hexSha;
       verifiedBundleFilename = file.name;
@@ -1522,15 +1580,31 @@ async function applyAirgapSigned() {
   const raw = document.getElementById("signedResponseInput").value.trim();
   const box = document.getElementById("modifyResultBox");
   try {
-    const signed = JSON.parse(raw);
+    const parsed = JSON.parse(raw);
+    const payload = parsed && parsed.staged_child_delegation
+      ? { cutoverBundle: parsed }
+      : { signedDelegation: parsed };
     const res = await api("/api/modify/apply-signed", {
       method: "POST",
-      body: JSON.stringify({ signedDelegation: signed }),
+      body: JSON.stringify(payload),
     });
-    sessionFinished = true;
     if (modifyInterval) clearInterval(modifyInterval);
     box.className = "alert ok";
-    box.textContent = res.message + " Updated DNS Anchor: " + res.dnsAnchorRecord;
+    if (res.staged) {
+      document.getElementById("modifyCountdownLabel").textContent = "Staged on disk (no parent key in RAM — safe to resume after DNS propagation)";
+      document.getElementById("globalTimerBadge").textContent = "Cutover Staged";
+      box.textContent = res.message + (res.dnsAnchorRecord ? "\\n\\nUpdated DNS TXT Record (publish after pinning to IPFS):\\n" + res.dnsAnchorRecord : "");
+      if (res.dnsAnchorRecord) {
+        const succBox = document.getElementById("ipfsSuccessorResult");
+        if (succBox) {
+          succBox.textContent = "Gate A Complete — CID: " + (res.cid || "") + " (epoch " + (res.epoch || "") + ")\\nDNS TXT:\\n" + res.dnsAnchorRecord;
+          succBox.classList.remove("hidden");
+        }
+      }
+    } else {
+      sessionFinished = true;
+      box.textContent = res.message + (res.dnsAnchorRecord ? " Updated DNS Anchor: " + res.dnsAnchorRecord : "");
+    }
     box.classList.remove("hidden");
   } catch (err) {
     box.className = "alert danger";
@@ -1791,6 +1865,21 @@ setInterval(() => {
         document.getElementById("modIpsInput").value = (ex.endpointFirewall.bound_ips || []).join(", ");
         document.getElementById("modPortsInput").value = (ex.endpointFirewall.bound_ports || []).join(", ");
         document.getElementById("modHostsInput").value = (ex.endpointFirewall.allowed_hosts || []).join(", ");
+      }
+      if (discoveryData.pendingStagedCutover && discoveryData.pendingStagedCutover.hasStagedDelegation) {
+        const p = discoveryData.pendingStagedCutover;
+        const rBox = document.getElementById("resumeCutoverBox");
+        const rDet = document.getElementById("resumeCutoverDetails");
+        const rDns = document.getElementById("resumeCutoverDns");
+        if (rBox && rDet) {
+          rDet.textContent = "Staged cutover found on disk for " + (p.domain || "this domain") +
+            (p.hasStagedAnchor ? " (Gate A complete: epoch " + p.epoch + ", CID " + p.cid + ")." : " (staged delegation ready; complete Gate A next).");
+          if (p.dnsAnchorRecord && rDns) {
+            rDns.textContent = p.dnsAnchorRecord;
+            rDns.classList.remove("hidden");
+          }
+          rBox.classList.remove("hidden");
+        }
       }
       renderIpv6Gate(discoveryData.ipv6Status, "modify");
       startModifyTimer();

@@ -259,6 +259,57 @@ export function verifyServerWrapBinding(
   }
 }
 
+export const LABEL_SERVER_HANDSHAKE_V2 = "ELYSIUMX2-SERVER-HS-V2";
+
+export interface ServerHandshakeSignedFields {
+  sidHex: string;
+  pkTlsSha3Hex: string;
+  aead: string;
+  ssTlsMode: string;
+  directionalNonces: boolean;
+  serverX25519PubB64?: string;
+  window: number;
+}
+
+/**
+ * Canonical digest covering all negotiated handshake response fields (N10):
+ * SHA3-256("ELYSIUMX2-SERVER-HS-V2|" + sid + "|" + pk_tls_sha3_256 + "|" + aead + "|" + ss_tls_mode + "|" + (directional_nonces ? "1" : "0") + "|" + (server_x25519_pub ?? "") + "|" + window)
+ */
+export function serverHandshakeDigest(fields: ServerHandshakeSignedFields): Uint8Array {
+  const canonical = [
+    LABEL_SERVER_HANDSHAKE_V2,
+    fields.sidHex.toLowerCase(),
+    fields.pkTlsSha3Hex.toLowerCase(),
+    fields.aead,
+    fields.ssTlsMode,
+    fields.directionalNonces ? "1" : "0",
+    fields.serverX25519PubB64 ?? "",
+    String(fields.window),
+  ].join("|");
+  return sha3(utf8(canonical));
+}
+
+/** server_hs_sig = ML-DSA-65.Sign(sk_srv_dsa, serverHandshakeDigest(fields)) */
+export function signServerHandshakeFields(
+  keyring: ServerKeyring,
+  fields: ServerHandshakeSignedFields,
+): Uint8Array {
+  return ml_dsa65.sign(serverHandshakeDigest(fields), keyring.mlDsaSecret);
+}
+
+export function verifyServerHandshakeFields(
+  mlDsaPk: Uint8Array,
+  fields: ServerHandshakeSignedFields,
+  sig: Uint8Array,
+): boolean {
+  if (sig.length !== 3309) return false;
+  try {
+    return ml_dsa65.verify(sig, serverHandshakeDigest(fields), mlDsaPk);
+  } catch {
+    return false;
+  }
+}
+
 /** SHA3-256(pk_TLS || sid) */
 export function browserBindingDigest(pkTls: Uint8Array, sid: Uint8Array): Uint8Array {
   return sha3(concat(pkTls, sid));

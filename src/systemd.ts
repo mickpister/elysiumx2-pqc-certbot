@@ -64,7 +64,27 @@ export function renderSysusersConf(serviceUser = DEFAULT_SERVICE_USER, serviceGr
   ].join("\n");
 }
 
-/** Render systemd tmpfiles.d drop-in ensuring stateDir and Port Shield log dir ownership/permissions. */
+/**
+ * Exact set of runtime files inside stateDir that the unprivileged wrapper service reads/writes.
+ * Sensitive root-only paths (certs/, account/, tls/, renewal.json, privkey.pem) are NEVER given to the wrapper user.
+ */
+export const WRAPPER_RUNTIME_FILES = [
+  "wrapper.json",
+  "server-keyring.json",
+  "leaf-cert.pem",
+  "child-delegation.json",
+  "ipfs-anchor.json",
+  "ipfs-lock-state.json",
+  "parent-hybrid-pub.json",
+  "parent-hybrid-state.json",
+  "taproot-merge.json",
+  "dns-anchor.txt",
+] as const;
+
+/** Sensitive root-only subdirectories under stateDir that hold TLS private keys, CA account keys, and renewal metadata. */
+export const ROOT_ONLY_STATE_SUBDIRS = ["certs", "account", "tls"] as const;
+
+/** Render systemd tmpfiles.d drop-in ensuring scoped wrapper ownership while keeping certs/, account/, tls/ root-only (0700). */
 export function renderTmpfilesConf(options: {
   stateDir: string;
   logDir?: string;
@@ -74,13 +94,17 @@ export function renderTmpfilesConf(options: {
   const user = options.serviceUser ?? DEFAULT_SERVICE_USER;
   const group = options.serviceGroup ?? user;
   const logDir = options.logDir ?? PORT_SHIELD_LOG_DIR;
+  const resolvedState = path.resolve(options.stateDir);
   return [
     "# ElysiumX2 Post-Quantum Certbot directory ownership & permissions",
     "# Install to /etc/tmpfiles.d/elysiumx2-pqc.conf and run: systemd-tmpfiles --create",
-    "d " + path.resolve(options.stateDir) + " 0750 " + user + " " + group + " -",
+    "# Scoped ownership: wrapper owns stateDir top-level + runtime files + logDir only.",
+    "# Private TLS keys (certs/), CA account keys (account/), and renewal.json stay root:root 0700/0600.",
+    "d " + resolvedState + " 0750 " + user + " " + group + " -",
     "d " + logDir + " 0750 " + user + " " + group + " -",
-    "Z " + path.resolve(options.stateDir) + " - " + user + " " + group + " -",
     "Z " + logDir + " - " + user + " " + group + " -",
+    ...ROOT_ONLY_STATE_SUBDIRS.map((sub) => "d " + path.join(resolvedState, sub) + " 0700 root root -"),
+    ...WRAPPER_RUNTIME_FILES.map((f) => "z " + path.join(resolvedState, f) + " - " + user + " " + group + " -"),
     "",
   ].join("\n");
 }
@@ -88,26 +112,32 @@ export function renderTmpfilesConf(options: {
 export interface ProvisionServiceUserResult {
   serviceUser: string;
   serviceGroup: string;
+  webServerGroup?: string | null;
   groupCreated: boolean;
   userCreated: boolean;
   chownedPaths: string[];
+  rootProtectedPaths: string[];
   commandsRun: string[];
   warnings: string[];
 }
 
 /**
- * Idempotently create the unprivileged elysiumx2-pqc system user & group and chown
- * stateDir + /var/log/elysiumx2-pqc so systemd starts cleanly without status=217/USER or EACCES.
+ * Idempotently create the unprivileged elysiumx2-pqc system user & group, add it to the
+ * web server group (so the wrapper can chgrp its Unix socket for Nginx/Apache/Caddy access),
+ * and scope ownership ONLY to wrapper runtime files + logDir while keeping certs/, account/,
+ * tls/, privkey.pem, and renewal.json strictly root:root 0700/0600.
  */
 export function provisionServiceUser(options: {
   stateDir: string;
   logDir?: string;
   serviceUser?: string;
   serviceGroup?: string;
+  webServerGroup?: string | null;
   execFn?: (cmd: string, args: string[]) => void;
 }): ProvisionServiceUserResult {
   const serviceUser = options.serviceUser ?? DEFAULT_SERVICE_USER;
   const serviceGroup = options.serviceGroup ?? serviceUser;
+  const webServerGroup = options.webServerGroup !== undefined ? options.webServerGroup : detectWebServerGroup();
   const logDir = options.logDir ?? PORT_SHIELD_LOG_DIR;
   const exec =
     options.execFn ??
@@ -165,28 +195,79 @@ export function provisionServiceUser(options: {
     }
   }
 
+  if (webServerGroup && webServerGroup !== serviceGroup) {
+    try {
+      run("usermod", ["-aG", webServerGroup, serviceUser]);
+    } catch (err) {
+      warnings.push("usermod -aG " + webServerGroup + " failed: " + (err instanceof Error ? err.message : String(err)));
+    }
+  }
+
   const chownedPaths: string[] = [];
-  for (const target of [path.resolve(options.stateDir), logDir]) {
+  const rootProtectedPaths: string[] = [];
+  const resolvedState = path.resolve(options.stateDir);
+
+  // 1. stateDir top-level ONLY (NEVER recursive chown -R on stateDir!)
+  try {
+    fs.mkdirSync(resolvedState, { recursive: true, mode: 0o750 });
+    run("chown", [serviceUser + ":" + serviceGroup, resolvedState]);
+    chownedPaths.push(resolvedState);
+  } catch (err) {
+    warnings.push("stateDir setup " + resolvedState + " failed: " + (err instanceof Error ? err.message : String(err)));
+  }
+
+  // 2. Chown ONLY the explicit wrapper runtime files inside stateDir
+  for (const filename of WRAPPER_RUNTIME_FILES) {
+    const filePath = path.join(resolvedState, filename);
+    if (!fs.existsSync(filePath)) continue;
     try {
-      fs.mkdirSync(target, { recursive: true, mode: 0o750 });
+      run("chown", [serviceUser + ":" + serviceGroup, filePath]);
+      chownedPaths.push(filePath);
     } catch (err) {
-      warnings.push("mkdir " + target + " failed: " + (err instanceof Error ? err.message : String(err)));
-      continue;
+      warnings.push("chown " + filePath + " failed: " + (err instanceof Error ? err.message : String(err)));
     }
+  }
+
+  // 3. Explicitly enforce root:root 0700 on sensitive subdirectories (certs/, account/, tls/) and 0600 on renewal.json/privkey.pem
+  for (const sub of ROOT_ONLY_STATE_SUBDIRS) {
+    const subPath = path.join(resolvedState, sub);
+    if (!fs.existsSync(subPath)) continue;
     try {
-      run("chown", ["-R", serviceUser + ":" + serviceGroup, target]);
-      chownedPaths.push(target);
+      run("chown", ["-R", "root:root", subPath]);
+      run("chmod", ["0700", subPath]);
+      rootProtectedPaths.push(subPath);
     } catch (err) {
-      warnings.push("chown " + target + " failed: " + (err instanceof Error ? err.message : String(err)));
+      warnings.push("protect " + subPath + " failed: " + (err instanceof Error ? err.message : String(err)));
     }
+  }
+  const topRenewal = path.join(resolvedState, "renewal.json");
+  if (fs.existsSync(topRenewal)) {
+    try {
+      run("chown", ["root:root", topRenewal]);
+      run("chmod", ["0600", topRenewal]);
+      rootProtectedPaths.push(topRenewal);
+    } catch (err) {
+      warnings.push("protect " + topRenewal + " failed: " + (err instanceof Error ? err.message : String(err)));
+    }
+  }
+
+  // 4. Port Shield logDir (recursive is safe; contains only ban logs)
+  try {
+    fs.mkdirSync(logDir, { recursive: true, mode: 0o750 });
+    run("chown", ["-R", serviceUser + ":" + serviceGroup, logDir]);
+    chownedPaths.push(logDir);
+  } catch (err) {
+    warnings.push("logDir setup " + logDir + " failed: " + (err instanceof Error ? err.message : String(err)));
   }
 
   return {
     serviceUser,
     serviceGroup,
+    webServerGroup,
     groupCreated,
     userCreated,
     chownedPaths,
+    rootProtectedPaths,
     commandsRun,
     warnings,
   };
@@ -294,7 +375,7 @@ export function renderSystemdUnit(options: {
     "ProtectSystem=strict",
     "ProtectHome=true",
     "ReadWritePaths=" + rwPaths,
-    "InaccessiblePaths=/etc/letsencrypt/live /etc/letsencrypt/archive /etc/pki/tls/private /etc/ssl/private",
+    "InaccessiblePaths=-/etc/letsencrypt/live -/etc/letsencrypt/archive -/etc/pki/tls/private -/etc/ssl/private -" + path.join(path.resolve(options.stateDir), "certs") + " -" + path.join(path.resolve(options.stateDir), "account") + " -" + path.join(path.resolve(options.stateDir), "tls"),
     "Environment=NODE_ENV=production",
     "",
     "[Install]",
@@ -354,6 +435,8 @@ export function renderApacheSnippet(
     "",
     "<IfModule mod_headers.c>",
     '    Header always set X-ElysiumX2-PQC "' + PQC_HEADER_VALUE + '"',
+    '    RequestHeader set X-Real-IP "%{REMOTE_ADDR}s"',
+    '    RequestHeader set X-Forwarded-For "%{REMOTE_ADDR}s"',
     "</IfModule>",
     "",
     "<IfModule mod_proxy.c>",
@@ -379,6 +462,8 @@ export function renderCaddySnippet(
     'header X-ElysiumX2-PQC "' + PQC_HEADER_VALUE + '"',
     "handle /.well-known/elysiumx2-pqc* {",
     "    reverse_proxy " + target + " {",
+    "        header_up X-Real-IP {remote_host}",
+    "        header_up X-Forwarded-For {remote_host}",
     "        header_up X-Forwarded-Host {host}",
     "        header_up X-Forwarded-Port {server_port}",
     "    }",
@@ -474,6 +559,9 @@ export function generateWrapArtifacts(options: WrapGenerationOptions): Generated
     listenHost,
     listenPort,
     ...(options.socketPath ? { socketPath: options.socketPath } : {}),
+    ...(options.socketPath && (options.webServerGroup ?? detectWebServerGroup())
+      ? { socketGroup: (options.webServerGroup ?? detectWebServerGroup()) as string }
+      : {}),
     ...(normFirewall ? { endpointFirewall: normFirewall } : {}),
     stateDir: path.resolve(options.stateDir),
     kemSuite,

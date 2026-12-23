@@ -135,3 +135,23 @@ export function generateParentalRootBundle(input: {
     hybridParentMldsaPubB64: toBase64(input.hybridParent.mldsaPublic),
   };
 }
+
+/**
+ * Extract the embedded hybrid ECDSA P-256 + ML-DSA-65 Tier-1 parent root secrets from an
+ * uploaded parental_root_private_key-*.py bundle (held strictly in RAM; caller MUST zeroize).
+ */
+export function extractHybridParentSecretsFromBundle(
+  pyContent: string,
+): { ecdsaSecret: Uint8Array; mldsaSeed: Uint8Array } | null {
+  const ecMatch = pyContent.match(/PARENT_ECDSA_P256_SECRET_HEX\s*=\s*"([0-9a-fA-F]{64})"/);
+  const mlMatch = pyContent.match(/PARENT_MLDSA65_SEED_B64\s*=\s*"([A-Za-z0-9+/=]+)"/);
+  if (!ecMatch || !mlMatch) return null;
+  const ecdsaSecret = new Uint8Array(Buffer.from(ecMatch[1], "hex"));
+  const mldsaSeed = new Uint8Array(Buffer.from(mlMatch[1], "base64"));
+  if (ecdsaSecret.length !== 32 || mldsaSeed.length !== 32) {
+    ecdsaSecret.fill(0);
+    mldsaSeed.fill(0);
+    return null;
+  }
+  return { ecdsaSecret, mldsaSeed };
+}

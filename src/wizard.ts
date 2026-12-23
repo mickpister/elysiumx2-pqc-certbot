@@ -44,19 +44,40 @@ import {
 import {
   formatDownloadedParentFilename,
   generateParentBundle,
+  isInsideUploadStagingDir,
   isProtectedBackupFilename,
+  matchesExpectedBackupFilename,
   parseParentBundleContent,
   searchParentBundles,
   shredFile,
   zeroizeParentBundle,
   type ParentBundleResult,
 } from "./parent-bundle.js";
-import { generateWrapArtifacts } from "./systemd.js";
+import { generateWrapArtifacts, provisionServiceUser } from "./systemd.js";
 import { renderWizardHtml } from "./wizard-ui.js";
 import { persistServerKeyring } from "./crypto.js";
-import { applySuccessorAnchor, promoteStagedAnchor, PhaseEngine, PhaseError, type PhasePolicyInput } from "./wizard/phases.js";
+import {
+  applySuccessorAnchor,
+  promoteStagedAnchor,
+  promoteStagedCutoverWithJournal,
+  recoverInterruptedPromotion,
+  PhaseEngine,
+  PhaseError,
+  type PhasePolicyInput,
+} from "./wizard/phases.js";
 import { ANCHOR_DOWNLOAD_FILENAME } from "./ipfs-pin.js";
-import { ANCHOR_SIG_ALG, ANCHOR_PROTOCOL_VERSION } from "./ipfs-anchor.js";
+import {
+  ANCHOR_SIG_ALG,
+  ANCHOR_PROTOCOL_VERSION,
+  ANCHOR_STATE_FILENAME,
+  canonicalJsonBytes,
+  computeCidV1Raw,
+  hybridParentFromSecrets,
+  signIpfsAnchor,
+  zeroizeHybridParentRoot,
+  type SignedIpfsAnchor,
+} from "./ipfs-anchor.js";
+import { extractHybridParentSecretsFromBundle } from "./parental-root.js";
 import {
   renderTls13ApacheSnippet,
   renderTls13CaddySnippet,
@@ -120,7 +141,11 @@ export interface WizardOptions {
   port?: number;
   dnsTimeoutSeconds?: number;
   scrubTimeoutSeconds?: number;
+  /** T8: Fixed deadline (seconds) after Gate 2 passes before activation must occur (defaults to scrubTimeoutSeconds). */
+  postGate2TimeoutSeconds?: number;
   modifyUploadTimeoutSeconds?: number;
+  /** Skip automatic provisionServiceUser() during activation (mainly for non-root tests). */
+  skipProvisionUser?: boolean;
   dnsQuorumRequired?: number;
   dnsLookupFn?: TxtLookupFn;
   /** v2.0.1: injectable domain AAAA lookup for the IPv6 auto-detection gate (defaults to system resolver). */
@@ -409,7 +434,11 @@ export async function startWizardDaemon(options: WizardOptions = {}): Promise<Ru
   const host = options.host ?? "0.0.0.0";
   const uploadDir = options.uploadDir ?? DEFAULT_PARENT_UPLOAD_DIR;
   const dnsTimeoutSeconds = options.dnsTimeoutSeconds ?? DEFAULT_DNS_TIMEOUT_SECONDS;
+  // T9: Complete any promotion interrupted by a crash before inspecting existing installation
+  recoverInterruptedPromotion(stateDir);
+
   const scrubTimeoutSeconds = options.scrubTimeoutSeconds ?? DEFAULT_SCRUB_TIMEOUT_SECONDS;
+  const postGate2TimeoutSeconds = options.postGate2TimeoutSeconds ?? scrubTimeoutSeconds;
   const modifyUploadTimeoutSeconds = options.modifyUploadTimeoutSeconds ?? DEFAULT_MODIFY_UPLOAD_TIMEOUT_SECONDS;
 
   const discovery: FullDiscoveryReport = discoverEnvironment({ root: rootDir, stateDir });
@@ -444,7 +473,50 @@ export async function startWizardDaemon(options: WizardOptions = {}): Promise<Ru
   let downloadCompleted = false;
   let expectedDownloadedFilename: string | null = null;
   let parentBundleBuf: Buffer | null = null;
-  const refreshExistingInstall = (): void => {
+  const getPendingStagedCutover = (): {
+    hasStagedDelegation: boolean;
+    hasStagedAnchor: boolean;
+    domain: string | null;
+    epSha3: string | null;
+    cid: string | null;
+    epoch: number | null;
+    expiresAt: string | null;
+    dnsAnchorRecord: string | null;
+  } | null => {
+    const stagedDelPath = path.join(stateDir, "staged-child-delegation.json");
+    if (!fs.existsSync(stagedDelPath)) return null;
+    try {
+      const del = JSON.parse(fs.readFileSync(stagedDelPath, "utf8")) as ChildDelegation;
+      const stagedMetaPath = path.join(stateDir, "staged-ipfs-anchor-meta.json");
+      const hasStagedAnchor = fs.existsSync(path.join(stateDir, "staged-ipfs-anchor.json")) && fs.existsSync(stagedMetaPath);
+      let cid: string | null = null;
+      let epoch: number | null = null;
+      let expiresAt: string | null = null;
+      if (hasStagedAnchor) {
+        const meta = JSON.parse(fs.readFileSync(stagedMetaPath, "utf8")) as { cid?: string; epoch?: number; expires_at?: string };
+        cid = meta.cid ?? null;
+        epoch = meta.epoch ?? null;
+        expiresAt = meta.expires_at ?? null;
+      }
+      const dnsAnchorRecord = hasStagedAnchor && cid
+        ? `_elysiumx2-pqc.${del.domain} IN TXT "v=elysiumx2-pqc-v2; alg=${ANCHOR_SIG_ALG}; child_dsa_sha3=${del.pk_child_dsa_sha3_256}${del.ep_sha3 ? "; ep_sha3=" + del.ep_sha3 : ""}; ipfs_cid=${cid}${epoch ? "; ipfs_epoch=" + epoch : ""}${expiresAt ? "; ipfs_exp=" + expiresAt : ""}"`
+        : null;
+      return {
+        hasStagedDelegation: true,
+        hasStagedAnchor,
+        domain: del.domain ?? null,
+        epSha3: del.ep_sha3 ?? null,
+        cid,
+        epoch,
+        expiresAt,
+        dnsAnchorRecord,
+      };
+    } catch {
+      return null;
+    }
+  };
+
+    const refreshExistingInstall = (): void => {
     discovery.existingInstall = detectExistingInstallation(stateDir);
   };
 
@@ -468,6 +540,9 @@ export async function startWizardDaemon(options: WizardOptions = {}): Promise<Ru
   // Modify Mode post-authentication state: authenticated parent key is held ONLY in RAM
   // (the uploaded .py file on disk is multi-pass shredded immediately after authentication).
   let modifyParentKeyBuf: Buffer | null = null;
+  let modifyHybridSecrets: { ecdsaSecret: Uint8Array; mldsaSeed: Uint8Array } | null = null;
+  let gate2PostPassTimer: NodeJS.Timeout | null = null;
+  let gate2DeadlineAt: number | null = null;
   let modifyAuthMethod: "upload" | "airgap" | null = null;
   let modifyAppliedCount = 0;
   let modifyPendingSigned: ChildDelegation | null = null;
@@ -559,6 +634,11 @@ export async function startWizardDaemon(options: WizardOptions = {}): Promise<Ru
       clearTimeout(modifyPostAuthTimer);
       modifyPostAuthTimer = null;
     }
+    if (gate2PostPassTimer) {
+      clearTimeout(gate2PostPassTimer);
+      gate2PostPassTimer = null;
+      gate2DeadlineAt = null;
+    }
 
     // 1. Zeroize RAM parent bundle Buffer and shred any non-protected temp file
     if (parentBundleBuf) {
@@ -578,6 +658,11 @@ export async function startWizardDaemon(options: WizardOptions = {}): Promise<Ru
     if (modifyParentKeyBuf) {
       modifyParentKeyBuf.fill(0);
       modifyParentKeyBuf = null;
+    }
+    if (modifyHybridSecrets) {
+      modifyHybridSecrets.ecdsaSecret.fill(0);
+      modifyHybridSecrets.mldsaSeed.fill(0);
+      modifyHybridSecrets = null;
     }
     modifyPendingSigned = null;
     phases.zeroizeSecrets();
@@ -716,7 +801,10 @@ export async function startWizardDaemon(options: WizardOptions = {}): Promise<Ru
               wizardPort: actualPort,
               dnsTimeoutSeconds,
               scrubTimeoutSeconds,
+              postGate2TimeoutSeconds,
+              postGate2DeadlineAt: gate2DeadlineAt,
               modifyUploadTimeoutSeconds,
+              pendingStagedCutover: getPendingStagedCutover(),
               leafDistro,
               leafDetection: ipv6DomainParam ? detectExistingLeafCerts(ipv6DomainParam, { root: rootDir, extraCertDirs: [bootstrapTlsRoot, bootstrapCertsRoot] }) : null,
             }, cookieHeaders);
@@ -1287,7 +1375,7 @@ export async function startWizardDaemon(options: WizardOptions = {}): Promise<Ru
                 return;
               }
               const suppliedName = typeof body.verifiedFilename === "string" ? path.basename(body.verifiedFilename.trim()) : "";
-              if (!expectedDownloadedFilename || !suppliedName || suppliedName !== expectedDownloadedFilename) {
+              if (!expectedDownloadedFilename || !suppliedName || !matchesExpectedBackupFilename(suppliedName, expectedDownloadedFilename)) {
                 sendJson(
                   res,
                   400,
@@ -1383,9 +1471,28 @@ export async function startWizardDaemon(options: WizardOptions = {}): Promise<Ru
               return;
             }
             const body = await readJsonBody(req);
-            const signed = body.signedDelegation as ChildDelegation | undefined;
+            // T2: Accept EITHER a full stage-cutover bundle (with staged_child_delegation + successor_anchor_canonical)
+            // OR a plain signed ChildDelegation JSON.
+            const rawBundle =
+              (body.cutoverBundle && typeof body.cutoverBundle === "object"
+                ? (body.cutoverBundle as Record<string, unknown>)
+                : body.signedDelegation &&
+                    typeof body.signedDelegation === "object" &&
+                    typeof (body.signedDelegation as Record<string, unknown>).staged_child_delegation === "object"
+                  ? (body.signedDelegation as Record<string, unknown>)
+                  : typeof body.staged_child_delegation === "object"
+                    ? (body as Record<string, unknown>)
+                    : null);
+            const signed = (rawBundle
+              ? rawBundle.staged_child_delegation
+              : body.signedDelegation) as ChildDelegation | undefined;
+            const bundledSuccessorCanonical =
+              rawBundle && typeof rawBundle.successor_anchor_canonical === "string"
+                ? rawBundle.successor_anchor_canonical.trim()
+                : null;
+
             if (!signed || typeof signed !== "object") {
-              sendJson(res, 400, { error: "signedDelegation JSON object is required" }, cookieHeaders);
+              sendJson(res, 400, { error: "signedDelegation or stage-cutover bundle JSON object is required" }, cookieHeaders);
               return;
             }
             const cfg = discovery.existingInstall.config;
@@ -1415,7 +1522,12 @@ export async function startWizardDaemon(options: WizardOptions = {}): Promise<Ru
 
             modifyAuthenticated = true;
             modifyAuthMethod = "airgap";
-            startModifyPostAuthTimer();
+            // T2: Air-gapped flow holds NO parent private key in RAM, so cancel the initial upload timer
+            // and do NOT impose the 450-second parent-key scrub timer while waiting on IPFS pinning + DNS propagation.
+            if (modifyTimer) {
+              clearTimeout(modifyTimer);
+              modifyTimer = null;
+            }
 
             const ipfsStatePath = path.join(stateDir, "ipfs-lock-state.json");
             let ipfsState: { cid?: string; epoch?: number; expires_at?: string } | null = null;
@@ -1430,24 +1542,73 @@ export async function startWizardDaemon(options: WizardOptions = {}): Promise<Ru
             const liveDelegationPath = cfg.delegationPath ?? path.join(stateDir, "child-delegation.json");
 
             if (ipfsLockActive) {
-              // Zero-breakage staged cutover: write to staged-child-delegation.json so live server stays GREEN on current epoch.
+              // Staged cutover: write to staged-child-delegation.json so live server remains on current epoch.
               const stagedDelegationPath = path.join(stateDir, "staged-child-delegation.json");
               fs.writeFileSync(stagedDelegationPath, JSON.stringify(signed, null, 2) + "\n", { mode: 0o644 });
+
+              // T2: If a full stage-cutover bundle was pasted, verify & stage the matching successor anchor together (Gate A).
+              if (bundledSuccessorCanonical) {
+                try {
+                  const succRes = applySuccessorAnchor(
+                    stateDir,
+                    new TextEncoder().encode(bundledSuccessorCanonical),
+                    Date.now(),
+                    { stageOnly: true, expectedDelegation: signed },
+                  );
+                  refreshExistingInstall();
+                  const dom = succRes.domain || signed.domain;
+                  const childFp = succRes.childPubFp || signed.pk_child_dsa_sha3_256;
+                  const ep = succRes.epSha3 || signed.ep_sha3 || "";
+                  const dnsTxt = `_elysiumx2-pqc.${dom} IN TXT "v=elysiumx2-pqc-v2; alg=${ANCHOR_SIG_ALG}; child_dsa_sha3=${childFp}${ep ? "; ep_sha3=" + ep : ""}; ipfs_cid=${succRes.cid}; ipfs_epoch=${succRes.epoch}; ipfs_exp=${succRes.expiresAt}"`;
+                  sendJson(res, 200, {
+                    ok: true,
+                    staged: true,
+                    gateAComplete: true,
+                    ipfsLockActive: true,
+                    cid: succRes.cid,
+                    prevCid: succRes.prevCid,
+                    epoch: succRes.epoch,
+                    expiresAt: succRes.expiresAt,
+                    currentIpfsCid: ipfsState?.cid ?? null,
+                    currentIpfsEpoch: ipfsState?.epoch ?? 1,
+                    nextIpfsEpoch: succRes.epoch,
+                    epSha3: ep || null,
+                    childPubFp: childFp,
+                    dnsAnchorRecord: dnsTxt,
+                    successorAnchorCanonical: bundledSuccessorCanonical,
+                    stagedDelegationPath,
+                    delegationPath: liveDelegationPath,
+                    validUntil: signed.valid_until,
+                    message:
+                      "Full stage-cutover bundle verified and STAGED (Gate A complete; live server untouched). Pin the successor anchor to IPFS, update DNS TXT with the record below, then click Gate B (or resume later) to promote live.",
+                  }, cookieHeaders);
+                  return;
+                } catch (err) {
+                  // Clean up staged delegation if bundled successor failed verification
+                  try { fs.unlinkSync(stagedDelegationPath); } catch { /* ignore */ }
+                  const status = err instanceof PhaseError ? err.status : 422;
+                  sendJson(res, status, { error: err instanceof Error ? err.message : String(err) }, cookieHeaders);
+                  return;
+                }
+              }
+
               refreshExistingInstall();
               sendJson(res, 200, {
                 ok: true,
                 staged: true,
+                gateAComplete: false,
                 ipfsLockActive: true,
                 currentIpfsCid: ipfsState?.cid ?? null,
                 currentIpfsEpoch: ipfsState?.epoch ?? 1,
                 nextIpfsEpoch: (ipfsState?.epoch ?? 1) + 1,
                 epSha3: signed.ep_sha3 ?? null,
                 childPubFp: signed.pk_child_dsa_sha3_256,
+                dnsAnchorRecord: null,
                 stagedDelegationPath,
                 delegationPath: liveDelegationPath,
                 validUntil: signed.valid_until,
                 message:
-                  "Air-gapped signed Tier-2 child delegation verified and STAGED (live child-delegation.json untouched so your site stays GREEN). Pin the epoch+1 IPFS successor anchor first, submit it to /api/modify/ipfs-successor (Gate A), update DNS TXT, then promote via /api/modify/promote-staged (Gate B).",
+                  "Air-gapped signed Tier-2 child delegation verified and STAGED (live child-delegation.json untouched). Next: pin the epoch+1 IPFS successor anchor, submit it to Gate A (/api/modify/ipfs-successor), update DNS TXT, then promote via Gate B (/api/modify/promote-staged).",
               }, cookieHeaders);
               return;
             }
@@ -1506,15 +1667,45 @@ export async function startWizardDaemon(options: WizardOptions = {}): Promise<Ru
                 throw new Error("Uploaded .py parent root key does not match this server's authorized Tier-1 Parent Root");
               }
 
-              // Hold authenticated parent key ONLY in a mutable RAM Buffer; never write uploaded copy to disk.
-              // If serverSidePath was used and is NOT a protected *-downloaded.py backup, shred it.
+              // Hold authenticated parent key ONLY in mutable RAM Buffers; never write uploaded copy to disk.
               if (modifyParentKeyBuf) modifyParentKeyBuf.fill(0);
               modifyParentKeyBuf = Buffer.from(parsed.parentKeyPem, "utf8");
+              if (modifyHybridSecrets) {
+                modifyHybridSecrets.ecdsaSecret.fill(0);
+                modifyHybridSecrets.mldsaSeed.fill(0);
+              }
+              modifyHybridSecrets = extractHybridParentSecretsFromBundle(content);
               modifyAuthMethod = "upload";
               modifyAuthenticated = true;
               startModifyPostAuthTimer();
-              if (serverSidePath && !isProtectedBackupFilename(serverSidePath)) {
-                shredFile(serverSidePath, 3);
+
+              // T4: Protect *-downloaded.py everywhere EXCEPT inside the dedicated upload staging folder.
+              // Accurately report what happened to the file.
+              let shreddedFromDisk = false;
+              let diskStatusMessage: string;
+              if (serverSidePath) {
+                const inStaging = isInsideUploadStagingDir(serverSidePath, uploadDir);
+                if (inStaging) {
+                  shreddedFromDisk = shredFile(serverSidePath, 3, {
+                    allowUploadStagingDir: true,
+                    uploadStagingDir: uploadDir,
+                  });
+                  diskStatusMessage = shreddedFromDisk
+                    ? "Staging copy " + rawName + " in " + uploadDir + " was multi-pass shredded from disk; parent key held in RAM only for this session."
+                    : "WARNING: Failed to shred staging copy " + rawName + " from " + uploadDir + "; delete it manually. Parent key held in RAM only for this session.";
+                } else if (isProtectedBackupFilename(serverSidePath)) {
+                  shreddedFromDisk = false;
+                  diskStatusMessage =
+                    "Protected backup " + rawName + " outside the upload staging folder was NOT deleted from disk; move or remove it offline yourself. Parent key held in RAM only for this session.";
+                } else {
+                  shreddedFromDisk = shredFile(serverSidePath, 3);
+                  diskStatusMessage = shreddedFromDisk
+                    ? "Server file " + rawName + " was multi-pass shredded from disk; parent key held in RAM only for this session."
+                    : "Server file " + rawName + " could not be shredded from disk; remove it manually. Parent key held in RAM only for this session.";
+                }
+              } else {
+                diskStatusMessage =
+                  "Browser-uploaded " + rawName + " was read directly into RAM (never written to server disk) and will be zeroized on Finish or after " + scrubTimeoutSeconds + " seconds.";
               }
               refreshExistingInstall();
               const existing = discovery.existingInstall;
@@ -1522,8 +1713,9 @@ export async function startWizardDaemon(options: WizardOptions = {}): Promise<Ru
               sendJson(res, 200, {
                 ok: true,
                 authenticated: true,
+                shreddedFromDisk,
                 nextStep: "modify-actions",
-                message: "Parent .py authenticated. Uploaded " + rawName + " multi-pass shredded from disk; parent key held in RAM only for this session. Choose a Modify Action.",
+                message: "Parent .py authenticated. " + diskStatusMessage + " Choose a Modify Action.",
                 actions: MODIFY_ACTIONS.map((a) => ({
                   ...a,
                   disabled: a.id === "ipv6" && !ipv6Status.detected,
@@ -1627,31 +1819,22 @@ export async function startWizardDaemon(options: WizardOptions = {}): Promise<Ru
             });
 
             const delegationPath = cfg.delegationPath ?? path.join(stateDir, "child-delegation.json");
-            fs.writeFileSync(delegationPath, JSON.stringify(signed, null, 2) + "\n", { mode: 0o644 });
-            cfg.endpointFirewall = newFirewall;
-            fs.writeFileSync(path.join(stateDir, "wrapper.json"), JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
-            let ipfsActionSuffix = "";
-            try {
-              const ipfsStatePath = path.join(stateDir, "ipfs-lock-state.json");
-              if (fs.existsSync(ipfsStatePath)) {
-                const st = JSON.parse(fs.readFileSync(ipfsStatePath, "utf8")) as {
+            const ipfsStatePath = path.join(stateDir, "ipfs-lock-state.json");
+            let ipfsState: { alg_suite?: string; cid?: string; epoch?: number; expires_at?: string; validity_days?: number } | null = null;
+            if (fs.existsSync(ipfsStatePath)) {
+              try {
+                ipfsState = JSON.parse(fs.readFileSync(ipfsStatePath, "utf8")) as {
                   alg_suite?: string;
                   cid?: string;
                   epoch?: number;
                   expires_at?: string;
+                  validity_days?: number;
                 };
-                if (st.cid) {
-                  ipfsActionSuffix = `; alg=${st.alg_suite ?? ANCHOR_SIG_ALG}; ipfs_cid=${st.cid}${st.epoch ? "; ipfs_epoch=" + st.epoch : ""}${st.expires_at ? "; ipfs_exp=" + st.expires_at : ""}`;
-                }
+              } catch {
+                ipfsState = null;
               }
-            } catch {
-              // ignore
             }
-            const baseAnchor = formatDnsAnchorRecord(signed.domain, signed.pk_child_dsa_sha3_256, signed.ep_sha3);
-            const dnsAnchorRecord = ipfsActionSuffix
-              ? baseAnchor.replace(/"$/, ipfsActionSuffix + '"')
-              : baseAnchor;
-            refreshExistingInstall();
+            const ipfsLockActive = Boolean(ipfsState?.cid);
             const dnsAnchorRecordV6 = newFirewall.ep_v6_sha3
               ? formatIpv6DnsAnchorRecord(
                   signed.domain,
@@ -1660,6 +1843,129 @@ export async function startWizardDaemon(options: WizardOptions = {}): Promise<Ru
                   signed.pk_child_dsa_sha3_256,
                 )
               : null;
+
+            // T3: When IPFS Cybersecurity Lock is active, NEVER overwrite live child-delegation.json or wrapper.json
+            // and NEVER emit a DNS record mixing the NEW ep_sha3 with the OLD ipfs_cid.
+            if (ipfsLockActive) {
+              const stagedDelegationPath = path.join(stateDir, "staged-child-delegation.json");
+              fs.writeFileSync(stagedDelegationPath, JSON.stringify(signed, null, 2) + "\n", { mode: 0o644 });
+
+              const currentAnchorFile = path.join(stateDir, ANCHOR_STATE_FILENAME);
+              if (modifyHybridSecrets && fs.existsSync(currentAnchorFile)) {
+                const curBytes = new Uint8Array(fs.readFileSync(currentAnchorFile));
+                const curCid = computeCidV1Raw(curBytes);
+                const curAnchor = JSON.parse(Buffer.from(curBytes).toString("utf8")) as SignedIpfsAnchor;
+                const validityDays = Math.max(1, Math.min(730, Number(ipfsState?.validity_days ?? 90)));
+                const curIssuedMs = Date.parse(curAnchor.payload.issued_at);
+                const nowMs = Math.max(Date.now(), Number.isFinite(curIssuedMs) ? curIssuedMs + 1 : 0);
+                const issuedAt = new Date(nowMs).toISOString();
+                const expiresAt = new Date(nowMs + validityDays * 86_400_000).toISOString();
+                const newSubdomains = Array.from(
+                  new Set(
+                    (newFirewall.allowed_hosts ?? [])
+                      .map((h) => h.trim().toLowerCase().replace(/\.$/, ""))
+                      .filter((h) => h && h !== rootDomain.toLowerCase()),
+                  ),
+                ).sort();
+
+                const hybridRoot = hybridParentFromSecrets(
+                  new Uint8Array(modifyHybridSecrets.ecdsaSecret),
+                  new Uint8Array(modifyHybridSecrets.mldsaSeed),
+                );
+                let signedAnchorBytes: Uint8Array;
+                try {
+                  const built = signIpfsAnchor(
+                    {
+                      alg_suite: ANCHOR_SIG_ALG,
+                      child_pub_fp: signed.pk_child_dsa_sha3_256,
+                      domain: curAnchor.payload.domain,
+                      ep_sha3: signed.ep_sha3 ?? "",
+                      ep_v6_sha3: newFirewall.ep_v6_sha3 ?? null,
+                      epoch: curAnchor.payload.epoch + 1,
+                      expires_at: expiresAt,
+                      issued_at: issuedAt,
+                      parent_mldsa65_pub_b64: curAnchor.payload.parent_mldsa65_pub_b64,
+                      parent_pub_b64: curAnchor.payload.parent_pub_b64,
+                      parent_pub_fp: curAnchor.payload.parent_pub_fp,
+                      prev_cid: curCid,
+                      private_ports_salted_hash: curAnchor.payload.private_ports_salted_hash ?? null,
+                      protocol_version: ANCHOR_PROTOCOL_VERSION,
+                      subdomains: newSubdomains,
+                    },
+                    hybridRoot,
+                  );
+                  signedAnchorBytes = canonicalJsonBytes(built);
+                } finally {
+                  zeroizeHybridParentRoot(hybridRoot);
+                }
+
+                const succRes = applySuccessorAnchor(stateDir, signedAnchorBytes, nowMs, {
+                  stageOnly: true,
+                  expectedDelegation: signed,
+                });
+                const dom = succRes.domain || signed.domain;
+                const childFp = succRes.childPubFp || signed.pk_child_dsa_sha3_256;
+                const ep = succRes.epSha3 || signed.ep_sha3 || "";
+                const dnsAnchorRecord = `_elysiumx2-pqc.${dom} IN TXT "v=elysiumx2-pqc-v2; alg=${ANCHOR_SIG_ALG}; child_dsa_sha3=${childFp}${ep ? "; ep_sha3=" + ep : ""}; ipfs_cid=${succRes.cid}; ipfs_epoch=${succRes.epoch}; ipfs_exp=${succRes.expiresAt}"`;
+                modifyAppliedCount += 1;
+                refreshExistingInstall();
+                sendJson(res, 200, {
+                  ok: true,
+                  action,
+                  staged: true,
+                  gateAComplete: true,
+                  ipfsLockActive: true,
+                  appliedCount: modifyAppliedCount,
+                  message:
+                    "Action '" + action + "' STAGED with matching epoch+" + succRes.epoch + " IPFS successor anchor (live server untouched). Pin the successor anchor to IPFS, publish the updated DNS TXT record (contains NEW ep_sha3 + NEW ipfs_cid), then run Gate B (/api/modify/promote-staged) to promote live.",
+                  endpointFirewall: newFirewall,
+                  epSha3: ep || null,
+                  epV6Sha3: newFirewall.ep_v6_sha3 ?? null,
+                  cid: succRes.cid,
+                  prevCid: succRes.prevCid,
+                  epoch: succRes.epoch,
+                  expiresAt: succRes.expiresAt,
+                  validUntil: signed.valid_until,
+                  dnsAnchorRecord,
+                  dnsAnchorRecordV6,
+                  successorAnchorCanonical: Buffer.from(signedAnchorBytes).toString("utf8"),
+                  stagedDelegationPath,
+                  delegationPath,
+                  ipv6Status,
+                }, cookieHeaders);
+                return;
+              }
+
+              // Legacy Ed25519-only .py without embedded hybrid secrets: stage delegation only and omit DNS record until Gate A matches
+              modifyAppliedCount += 1;
+              refreshExistingInstall();
+              sendJson(res, 200, {
+                ok: true,
+                action,
+                staged: true,
+                gateAComplete: false,
+                ipfsLockActive: true,
+                appliedCount: modifyAppliedCount,
+                message:
+                  "Action '" + action + "' STAGED (live server untouched). Because IPFS Lock is active and no hybrid parent keys were present in this bundle, sign and submit a matching epoch+1 successor anchor via Gate A (/api/modify/ipfs-successor) before updating DNS.",
+                endpointFirewall: newFirewall,
+                epSha3: signed.ep_sha3 ?? null,
+                epV6Sha3: newFirewall.ep_v6_sha3 ?? null,
+                validUntil: signed.valid_until,
+                dnsAnchorRecord: null,
+                dnsAnchorRecordV6,
+                stagedDelegationPath,
+                delegationPath,
+                ipv6Status,
+              }, cookieHeaders);
+              return;
+            }
+
+            fs.writeFileSync(delegationPath, JSON.stringify(signed, null, 2) + "\n", { mode: 0o644 });
+            cfg.endpointFirewall = newFirewall;
+            fs.writeFileSync(path.join(stateDir, "wrapper.json"), JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
+            const dnsAnchorRecord = formatDnsAnchorRecord(signed.domain, signed.pk_child_dsa_sha3_256, signed.ep_sha3);
+            refreshExistingInstall();
             fs.writeFileSync(
               path.join(stateDir, "dns-anchor.txt"),
               dnsAnchorRecord + "\n" + (dnsAnchorRecordV6 ? dnsAnchorRecordV6 + "\n" : ""),
@@ -1671,6 +1977,8 @@ export async function startWizardDaemon(options: WizardOptions = {}): Promise<Ru
             sendJson(res, 200, {
               ok: true,
               action,
+              staged: false,
+              ipfsLockActive: false,
               appliedCount: modifyAppliedCount,
               message:
                 (action === "rotate"
@@ -1824,11 +2132,27 @@ export async function startWizardDaemon(options: WizardOptions = {}): Promise<Ru
               }
               if (req.method === "POST" && pathname === "/api/phases/gate2-check") {
                 const out = await phases.checkGate2();
-                if (out.gate2Passed && dnsTimer) {
-                  clearTimeout(dnsTimer);
-                  dnsTimer = null;
+                if (out.gate2Passed) {
+                  if (dnsTimer) {
+                    clearTimeout(dnsTimer);
+                    dnsTimer = null;
+                  }
+                  // T8: Start a fixed deadline immediately when Gate 2 passes so abandoned parent keys
+                  // in RAM are guaranteed to be zeroized and the daemon shut down if the user closes the page.
+                  if (!gate2PostPassTimer && !issuedArtifactsReady) {
+                    gate2DeadlineAt = Date.now() + postGate2TimeoutSeconds * 1000;
+                    gate2PostPassTimer = setTimeout(() => {
+                      if (!issuedArtifactsReady) {
+                        void scrubAndClose("Post-Gate-2 activation deadline expired; parent keys zeroized");
+                      }
+                    }, postGate2TimeoutSeconds * 1000);
+                  }
                 }
-                sendJson(res, 200, out, cookieHeaders);
+                sendJson(res, 200, {
+                  ...out,
+                  postGate2DeadlineSeconds: out.gate2Passed ? postGate2TimeoutSeconds : null,
+                  postGate2DeadlineAt: gate2DeadlineAt,
+                }, cookieHeaders);
                 return;
               }
               // Phase 6 + 7: custody export, issuance, activation
@@ -1861,6 +2185,11 @@ export async function startWizardDaemon(options: WizardOptions = {}): Promise<Ru
                 downloadCompleted = false;
                 expectedDownloadedFilename =
                   bundle.downloadedFilename ?? formatDownloadedParentFilename(pol.rootDomain, bundle.hybridParentPubFp);
+                if (gate2PostPassTimer) {
+                  clearTimeout(gate2PostPassTimer);
+                  gate2PostPassTimer = null;
+                  gate2DeadlineAt = null;
+                }
                 // Hard 450-second scrub timer starts IMMEDIATELY at activation (not waiting for Screen 5).
                 ensureScrubTimerStarted();
 
@@ -1950,7 +2279,18 @@ export async function startWizardDaemon(options: WizardOptions = {}): Promise<Ru
                 phases.markActivated();
                 issuedArtifactsReady = true;
                 dnsVerified = true;
+                const provisionCommand = "sudo elysiumx2-pqc-certbot provision-user --state-dir " + stateDir;
+                let provisionResult: ReturnType<typeof provisionServiceUser> | null = null;
+                if (!options.skipProvisionUser && typeof process.getuid === "function" && process.getuid() === 0) {
+                  try {
+                    provisionResult = provisionServiceUser({ stateDir });
+                  } catch {
+                    provisionResult = null;
+                  }
+                }
                 sendJson(res, 200, {
+                  provisionCommand,
+                  provisionResult,
                   ok: selfTestChecks.every((c) => c.passed),
                   phase: 7,
                   leafCert: { certPath: leafChoice.certPath, source: leafChoice.source, keyPath: leafChoice.keyPath ?? null },
@@ -2036,6 +2376,7 @@ export async function startWizardDaemon(options: WizardOptions = {}): Promise<Ru
                 Date.now(),
                 {
                   stageOnly: Boolean(stagedDel) && body.stageOnly !== false,
+                  expectedDelegation: stagedDel ?? null,
                   expectedEpSha3: stagedDel?.ep_sha3 ?? null,
                   expectedChildPubFp: stagedDel?.pk_child_dsa_sha3_256 ?? null,
                 },
@@ -2082,10 +2423,6 @@ export async function startWizardDaemon(options: WizardOptions = {}): Promise<Ru
               sendJson(res, 400, { error: "Modify mode requires an existing installation" }, cookieHeaders);
               return;
             }
-            if (!modifyAuthenticated) {
-              sendJson(res, 403, { error: "Parent .py authentication is required before promoting staged cutover" }, cookieHeaders);
-              return;
-            }
             const stagedDelPath = path.join(stateDir, "staged-child-delegation.json");
             if (!fs.existsSync(stagedDelPath)) {
               sendJson(res, 409, { error: "No staged-child-delegation.json found to promote" }, cookieHeaders);
@@ -2093,6 +2430,22 @@ export async function startWizardDaemon(options: WizardOptions = {}): Promise<Ru
             }
             const body = await readJsonBody(req);
             const stagedDel = JSON.parse(fs.readFileSync(stagedDelPath, "utf8")) as ChildDelegation;
+            // T2: Resuming Gate B on a later wizard run needs NO parent private key in RAM because we
+            // cryptographically re-verify the parent-signed staged delegation against the live trusted parent SPKI.
+            const cfgForVerify = discovery.existingInstall.config;
+            const leafPemForVerify = fs.readFileSync(cfgForVerify.certPath, "utf8");
+            const pkTlsForVerify = spkiFromCertificate(leafPemForVerify);
+            const existingSpkiForVerify = discovery.existingInstall.childDelegation?.parent_root_spki;
+            const trustedSpkiForVerify = existingSpkiForVerify
+              ? new Uint8Array(Buffer.from(existingSpkiForVerify, "base64"))
+              : undefined;
+            const stagedDelCheck = verifyChildDelegation(stagedDel, pkTlsForVerify, Date.now(), {
+              trustedParentSpki: trustedSpkiForVerify,
+            });
+            if (!stagedDelCheck.valid) {
+              sendJson(res, 403, { error: "Staged child delegation failed pre-promotion verification: " + stagedDelCheck.reason }, cookieHeaders);
+              return;
+            }
             const ipfsStatePath = path.join(stateDir, "ipfs-lock-state.json");
             const ipfsLockActive = fs.existsSync(ipfsStatePath);
             const stagedAnchorMetaPath = path.join(stateDir, "staged-ipfs-anchor-meta.json");
@@ -2135,15 +2488,22 @@ export async function startWizardDaemon(options: WizardOptions = {}): Promise<Ru
               }
             }
 
-            // Atomic live swap: staged-child-delegation.json -> child-delegation.json + staged IPFS anchor
+            // T9: Re-verify staged pair and execute journaled rename sequence with crash recovery
             const cfg = discovery.existingInstall.config;
             const liveDelegationPath = cfg.delegationPath ?? path.join(stateDir, "child-delegation.json");
-            fs.renameSync(stagedDelPath, liveDelegationPath);
-            if (stagedDel.endpoint_firewall) {
-              cfg.endpointFirewall = stagedDel.endpoint_firewall;
-              fs.writeFileSync(path.join(stateDir, "wrapper.json"), JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
+            let promotedAnchor: ReturnType<typeof promoteStagedAnchor> = null;
+            try {
+              const promoted = promoteStagedCutoverWithJournal({
+                stateDir,
+                liveDelegationPath,
+                wrapperConfig: cfg as unknown as Record<string, unknown>,
+              });
+              promotedAnchor = promoted.promotedAnchor;
+            } catch (err) {
+              const status = err instanceof PhaseError ? err.status : 422;
+              sendJson(res, status, { error: err instanceof Error ? err.message : String(err) }, cookieHeaders);
+              return;
             }
-            const promotedAnchor = promoteStagedAnchor(stateDir);
             refreshExistingInstall();
             let reloadResult: { webServer: string | null; wrapper: string | null } | null = null;
             if (body.reloadWrapper !== false) {

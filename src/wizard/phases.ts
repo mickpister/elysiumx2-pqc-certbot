@@ -20,6 +20,7 @@ import {
   formatIpv6DnsAnchorRecord,
   formatVerifyChallengeRecord,
   normalizeEndpointFirewallPolicy,
+  type ChildDelegation,
   type EndpointFirewallPolicy,
 } from "../delegation.js";
 import { buildThirdPartyDnsLinks, checkDnsTxtQuorum, type TxtLookupFn } from "../dns-verify.js";
@@ -570,11 +571,62 @@ export function readStoredLockState(stateDir: string): StoredLockState | null {
  *  - prev_cid equals the current CID and epoch = current epoch + 1
  *  - validity span <= 730 days
  */
+/**
+ * T6 + T9: Verify that ALL shared fields between a SignedIpfsAnchor payload and a ChildDelegation match:
+ * domain, child_pub_fp, ep_sha3, ep_v6_sha3, and normalized subdomains.
+ */
+export function verifyAnchorMatchesDelegation(
+  payload: IpfsAnchorPayload,
+  delegation: ChildDelegation,
+): void {
+  const delDomain = delegation.domain.trim().toLowerCase().replace(/\.$/, "");
+  if (payload.domain.toLowerCase() !== delDomain) {
+    throw new PhaseError(`Successor anchor domain (${payload.domain}) does not match staged delegation domain (${delDomain})`, 422);
+  }
+  if (
+    delegation.pk_child_dsa_sha3_256 &&
+    payload.child_pub_fp.toLowerCase() !== delegation.pk_child_dsa_sha3_256.toLowerCase()
+  ) {
+    throw new PhaseError("Successor anchor child_pub_fp does not match staged delegation pk_child_dsa_sha3_256", 422);
+  }
+  if (delegation.ep_sha3 && payload.ep_sha3.toLowerCase() !== delegation.ep_sha3.toLowerCase()) {
+    throw new PhaseError("Successor anchor ep_sha3 does not match staged delegation ep_sha3", 422);
+  }
+  const delV6 = delegation.endpoint_firewall?.ep_v6_sha3
+    ? delegation.endpoint_firewall.ep_v6_sha3.toLowerCase()
+    : null;
+  const ancV6 = payload.ep_v6_sha3 ? payload.ep_v6_sha3.toLowerCase() : null;
+  if (ancV6 !== delV6) {
+    throw new PhaseError(`Successor anchor ep_v6_sha3 (${ancV6 ?? "null"}) does not match staged delegation ep_v6_sha3 (${delV6 ?? "null"})`, 422);
+  }
+  const delSubs = Array.from(
+    new Set(
+      (delegation.endpoint_firewall?.allowed_hosts ?? [])
+        .map((h) => h.trim().toLowerCase().replace(/\.$/, ""))
+        .filter((h) => h && h !== delDomain),
+    ),
+  ).sort();
+  const ancSubs = Array.from(
+    new Set((payload.subdomains ?? []).map((s) => s.trim().toLowerCase().replace(/\.$/, "")).filter(Boolean)),
+  ).sort();
+  if (JSON.stringify(ancSubs) !== JSON.stringify(delSubs)) {
+    throw new PhaseError(
+      `Successor anchor subdomains [${ancSubs.join(", ")}] do not match staged delegation subdomains [${delSubs.join(", ")}]`,
+      422,
+    );
+  }
+}
+
 export function applySuccessorAnchor(
   stateDir: string,
   successorBytes: Uint8Array,
   nowMs = Date.now(),
-  opts?: { stageOnly?: boolean; expectedEpSha3?: string | null; expectedChildPubFp?: string | null },
+  opts?: {
+    stageOnly?: boolean;
+    expectedEpSha3?: string | null;
+    expectedChildPubFp?: string | null;
+    expectedDelegation?: ChildDelegation | null;
+  },
 ): SuccessorResult {
   const state = readStoredLockState(stateDir);
   const currentFile = path.join(stateDir, ANCHOR_STATE_FILENAME);
@@ -591,11 +643,15 @@ export function applySuccessorAnchor(
   if (p.parent_pub_b64 !== current.payload.parent_pub_b64 || p.parent_mldsa65_pub_b64 !== current.payload.parent_mldsa65_pub_b64) {
     throw new PhaseError("Successor anchor is signed by a different Tier-1 Parent Root (possible unauthorized re-install)", 403);
   }
-  if (opts?.expectedEpSha3 && p.ep_sha3 && p.ep_sha3.toLowerCase() !== opts.expectedEpSha3.toLowerCase()) {
-    throw new PhaseError("Successor anchor ep_sha3 does not match staged delegation ep_sha3", 422);
-  }
-  if (opts?.expectedChildPubFp && p.child_pub_fp && p.child_pub_fp.toLowerCase() !== opts.expectedChildPubFp.toLowerCase()) {
-    throw new PhaseError("Successor anchor child_pub_fp does not match staged delegation pk_child_dsa_sha3_256", 422);
+  if (opts?.expectedDelegation) {
+    verifyAnchorMatchesDelegation(p, opts.expectedDelegation);
+  } else {
+    if (opts?.expectedEpSha3 && p.ep_sha3 && p.ep_sha3.toLowerCase() !== opts.expectedEpSha3.toLowerCase()) {
+      throw new PhaseError("Successor anchor ep_sha3 does not match staged delegation ep_sha3", 422);
+    }
+    if (opts?.expectedChildPubFp && p.child_pub_fp && p.child_pub_fp.toLowerCase() !== opts.expectedChildPubFp.toLowerCase()) {
+      throw new PhaseError("Successor anchor child_pub_fp does not match staged delegation pk_child_dsa_sha3_256", 422);
+    }
   }
   const currentExpired = nowMs > Date.parse(current.payload.expires_at);
   if (!currentExpired) {
@@ -626,6 +682,127 @@ export function applySuccessorAnchor(
     gate2Record: "",
     anchorBytes: successorBytes,
   };
+}
+
+export const PROMOTION_JOURNAL_FILENAME = "promotion-journal.json";
+
+export interface PromotionJournal {
+  version: 1;
+  createdAt: string;
+  steps: Array<{ src: string; dst: string }>;
+  cleanup?: string[];
+}
+
+/**
+ * T9: Crash-recovery on startup. If a previous promotion was interrupted mid-rename while
+ * promotion-journal.json existed, finish every remaining (src -> dst) rename idempotently.
+ */
+export function recoverInterruptedPromotion(stateDir: string): boolean {
+  const journalPath = path.join(stateDir, PROMOTION_JOURNAL_FILENAME);
+  if (!fs.existsSync(journalPath)) return false;
+  try {
+    const journal = JSON.parse(fs.readFileSync(journalPath, "utf8")) as PromotionJournal;
+    for (const step of journal.steps ?? []) {
+      if (fs.existsSync(step.src)) {
+        fs.renameSync(step.src, step.dst);
+      }
+    }
+    for (const f of journal.cleanup ?? []) {
+      if (fs.existsSync(f)) {
+        try { fs.unlinkSync(f); } catch { /* ignore */ }
+      }
+    }
+    fs.unlinkSync(journalPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * T9: Re-verify the staged delegation + staged IPFS anchor pair immediately before promotion,
+ * prepare all temp files, write a crash-recovery promotion journal, and execute the rename sequence.
+ */
+export function promoteStagedCutoverWithJournal(options: {
+  stateDir: string;
+  liveDelegationPath: string;
+  wrapperConfig?: Record<string, unknown> | null;
+  nowMs?: number;
+}): { delegation: ChildDelegation; promotedAnchor: StoredLockState | null } {
+  const { stateDir, liveDelegationPath } = options;
+  const nowMs = options.nowMs ?? Date.now();
+  const stagedDelPath = path.join(stateDir, "staged-child-delegation.json");
+  if (!fs.existsSync(stagedDelPath)) {
+    throw new PhaseError("No staged-child-delegation.json found to promote", 409);
+  }
+  const stagedDel = JSON.parse(fs.readFileSync(stagedDelPath, "utf8")) as ChildDelegation;
+
+  const stagedAnchorPath = path.join(stateDir, "staged-ipfs-anchor.json");
+  const stagedMetaPath = path.join(stateDir, "staged-ipfs-anchor-meta.json");
+  const ipfsLockActive = fs.existsSync(path.join(stateDir, PARENT_HYBRID_STATE_FILENAME));
+  let promotedAnchor: StoredLockState | null = null;
+
+  if (ipfsLockActive) {
+    if (!fs.existsSync(stagedAnchorPath) || !fs.existsSync(stagedMetaPath)) {
+      throw new PhaseError(
+        "Gate A incomplete: IPFS Cybersecurity Lock is active, so a verified successor anchor must be staged before promoting.",
+        409,
+      );
+    }
+    const anchorBytes = new Uint8Array(fs.readFileSync(stagedAnchorPath));
+    const v = verifySignedIpfsAnchor(anchorBytes, { nowMs });
+    if (!v.valid) {
+      throw new PhaseError("Staged IPFS anchor failed pre-promotion re-verification: " + v.reason, 422);
+    }
+    const anchorObj = JSON.parse(Buffer.from(anchorBytes).toString("utf8")) as SignedIpfsAnchor;
+    verifyAnchorMatchesDelegation(anchorObj.payload, stagedDel);
+    promotedAnchor = JSON.parse(fs.readFileSync(stagedMetaPath, "utf8")) as StoredLockState;
+    const actualCid = computeCidV1Raw(anchorBytes);
+    if (promotedAnchor.cid !== actualCid) {
+      throw new PhaseError("Staged IPFS anchor metadata CID mismatch at promotion time", 422);
+    }
+  }
+
+  const steps: Array<{ src: string; dst: string }> = [];
+  const cleanup: string[] = [];
+
+  const tmpDel = path.join(stateDir, ".promoting-child-delegation.json");
+  fs.writeFileSync(tmpDel, JSON.stringify(stagedDel, null, 2) + "\n", { mode: 0o644 });
+  steps.push({ src: tmpDel, dst: liveDelegationPath });
+  cleanup.push(stagedDelPath);
+
+  if (options.wrapperConfig && stagedDel.endpoint_firewall) {
+    const nextCfg = { ...options.wrapperConfig, endpointFirewall: stagedDel.endpoint_firewall };
+    const tmpCfg = path.join(stateDir, ".promoting-wrapper.json");
+    fs.writeFileSync(tmpCfg, JSON.stringify(nextCfg, null, 2) + "\n", { mode: 0o600 });
+    steps.push({ src: tmpCfg, dst: path.join(stateDir, "wrapper.json") });
+  }
+
+  if (ipfsLockActive && promotedAnchor) {
+    const tmpAnc = path.join(stateDir, ".promoting-ipfs-anchor.json");
+    fs.copyFileSync(stagedAnchorPath, tmpAnc);
+    fs.chmodSync(tmpAnc, 0o644);
+    steps.push({ src: tmpAnc, dst: path.join(stateDir, ANCHOR_STATE_FILENAME) });
+
+    const tmpMeta = path.join(stateDir, ".promoting-ipfs-lock-state.json");
+    fs.writeFileSync(tmpMeta, JSON.stringify(promotedAnchor, null, 2) + "\n", { mode: 0o600 });
+    steps.push({ src: tmpMeta, dst: path.join(stateDir, PARENT_HYBRID_STATE_FILENAME) });
+
+    cleanup.push(stagedAnchorPath, stagedMetaPath);
+  }
+
+  const journalPath = path.join(stateDir, PROMOTION_JOURNAL_FILENAME);
+  const journal: PromotionJournal = {
+    version: 1,
+    createdAt: new Date(nowMs).toISOString(),
+    steps,
+    cleanup,
+  };
+  fs.writeFileSync(journalPath, JSON.stringify(journal, null, 2) + "\n", { mode: 0o600 });
+
+  recoverInterruptedPromotion(stateDir);
+
+  return { delegation: stagedDel, promotedAnchor };
 }
 
 export function promoteStagedAnchor(stateDir: string): StoredLockState | null {
