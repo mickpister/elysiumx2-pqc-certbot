@@ -1,0 +1,43 @@
+{
+  "name": "elysiumx2-pqc-certbot",
+  "version": "1.0.0",
+  "description": "Certbot-equivalent Linux server auto-detector and non-destructive post-quantum (ML-KEM / ML-DSA) TLS wrapper for ElysiumX²",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "elysiumx2-certbot": "./dist/cli.js",
+    "elysiumx2-pqc-certbot": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json && chmod +x dist/cli.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "start": "node dist/cli.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@noble/ciphers": "^2.5.0",
+    "@noble/curves": "^2.5.2",
+    "@noble/hashes": "^2.5.1",
+    "@noble/post-quantum": "^0.8.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

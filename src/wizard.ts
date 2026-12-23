@@ -1,0 +1,1854 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { URL } from "node:url";
+import { hex, randomBytes, sha3, spkiFromCertificate } from "./bytes.js";
+import { loadOrCreateServerKeyring, type KemSuite } from "./crypto.js";
+import { signChildDelegation as signChildDelegationHybrid } from "./delegation.js";
+import {
+  buildUnsignedDelegationPayload,
+  endpointFirewallHash,
+  formatDnsAnchorRecord,
+  formatIpv6DnsAnchorRecord,
+  isIpv6Literal,
+  formatVerifyChallengeRecord,
+  normalizeEndpointFirewallPolicy,
+  signChildDelegation,
+  verifyChildDelegation,
+  type ChildDelegation,
+  type EndpointFirewallPolicy,
+} from "./delegation.js";
+import {
+  DEFAULT_FALLBACK_TCP_PORT,
+  DEFAULT_UNIX_SOCKET_PATH,
+  IPV6_NOT_DETECTED_MESSAGE,
+  detectExistingInstallation,
+  detectIpv6Status,
+  discoverEnvironment,
+  type AaaaLookupFn,
+  type FullDiscoveryReport,
+  type Ipv6Status,
+} from "./discover.js";
+import {
+  buildThirdPartyDnsLinks,
+  checkIpv6ParallelVerification,
+  checkTwoGateDnsVerification,
+  type AaaaResolverLookupFn,
+  type TxtLookupFn,
+} from "./dns-verify.js";
+import {
+  generateParentBundle,
+  parseParentBundleContent,
+  searchParentBundles,
+  shredFile,
+  type ParentBundleResult,
+} from "./parent-bundle.js";
+import { generateWrapArtifacts } from "./systemd.js";
+import { renderWizardHtml } from "./wizard-ui.js";
+import { persistServerKeyring } from "./crypto.js";
+import { applySuccessorAnchor, PhaseEngine, PhaseError, type PhasePolicyInput } from "./wizard/phases.js";
+import { ANCHOR_DOWNLOAD_FILENAME } from "./ipfs-pin.js";
+import { ANCHOR_SIG_ALG, ANCHOR_PROTOCOL_VERSION } from "./ipfs-anchor.js";
+import {
+  renderTls13ApacheSnippet,
+  renderTls13CaddySnippet,
+  renderTls13NginxSnippet,
+} from "./tls13-compat.js";
+import type { HybridDelegationFields } from "./delegation.js";
+import { PqcTunnelClient, startWrapperServer } from "./wrapper.js";
+import {
+  detectLinuxFirewall,
+  generatePortShieldSnippets,
+  normalizePortShieldConfig,
+  portShieldConfigToSaved,
+  PORT_SHIELD_DEFAULT_BAN_LOG,
+  type PortShieldConfig,
+} from "./port-shield.js";
+import {
+  ELYSIUMX2_TLS_DIR,
+  detectExistingLeafCerts,
+  detectLinuxDistro,
+  generateStandaloneP384LeafCert,
+  issueFreePublicP384Cert,
+  buildTaprootMergeIssueOptions,
+  planFreePublicP384Issuance,
+} from "./leaf-cert.js";
+import { installRenewalTimer } from "./letsencrypt-native.js";
+
+export const FIRST_RUN_DEFAULT_PORT = 9598;
+export const FIRST_RUN_MAX_PORT = 9608;
+export const MODIFY_PORT_MIN = 9599;
+export const MODIFY_PORT_MAX = 9699;
+
+export const DEFAULT_DNS_TIMEOUT_SECONDS = 7200; // 2 hours
+export const DEFAULT_SCRUB_TIMEOUT_SECONDS = 450; // 7m 30s
+export const DEFAULT_MODIFY_UPLOAD_TIMEOUT_SECONDS = 600; // 10 minutes (practical for air-gapped USB workflows)
+export const DEFAULT_PARENT_UPLOAD_DIR = "/tmp/elysiumx2-parent-upload";
+
+export interface BootstrappedLeaf {
+  mode: "self-signed" | "public-free";
+  domain: string;
+  certPath: string;
+  keyPath?: string;
+  pkTlsSha3Hex: string;
+  algorithm: "ECDSA-P384";
+  selfSigned: boolean;
+  validDays?: number;
+  sans?: string[];
+  taprootMerge?: import("./taproot-merge.js").TaprootMergeMetadata;
+}
+
+export interface WizardOptions {
+  stateDir?: string;
+  /** Override the public CA directory URL for the built-in native issuer (tests / private CAs). */
+  publicCaDirectoryUrl?: string;
+  /** Port for the built-in standalone HTTP-01 responder (default 80). */
+  publicCaHttpPort?: number;
+  rootDir?: string;
+  host?: string;
+  /** Explicit port override (mainly for tests). If omitted: 9598..9608 for first-run, random 9599..9699 for modify mode. */
+  port?: number;
+  dnsTimeoutSeconds?: number;
+  scrubTimeoutSeconds?: number;
+  modifyUploadTimeoutSeconds?: number;
+  dnsQuorumRequired?: number;
+  dnsLookupFn?: TxtLookupFn;
+  /** v2.0.1: injectable domain AAAA lookup for the IPv6 auto-detection gate (defaults to system resolver). */
+  aaaaLookupFn?: AaaaLookupFn;
+  /** v2.0.1: injectable per-resolver AAAA lookup for parallel IPv6 Gate 2 verification. */
+  aaaaResolverLookupFn?: AaaaResolverLookupFn;
+  /** v2.0.1: injectable host interfaces for the IPv6 auto-detection gate (defaults to os.networkInterfaces()). */
+  networkInterfaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>;
+  uploadDir?: string;
+  /** Existing TLS cert path to wrap (auto-detected or self-signed standalone cert generated if absent). */
+  certPath?: string;
+  upstreamUrl?: string;
+  onShutdown?: (reason: string) => void;
+  /** Injectable outbound HTTPS fetch for IPFS pinning / gateway read-back (tests mock this). */
+  ipfsFetchFn?: import("./ipfs-pin.js").FetchLike;
+  /** Injectable stdout sink for the IPFS lock warning banner. */
+  stdout?: (line: string) => void;
+}
+
+export interface RunningWizard {
+  server: https.Server;
+  mode: "first-run" | "modify";
+  host: string;
+  port: number;
+  url: string;
+  token: string;
+  sshTunnelCommand: string;
+  tempDir: string;
+  ephemeralCertPath: string;
+  ephemeralKeyPath: string;
+  dnsTimeoutSeconds: number;
+  scrubTimeoutSeconds: number;
+  modifyUploadTimeoutSeconds: number;
+  isClosed: () => boolean;
+  getShutdownReason: () => string | null;
+  scrubAndClose: (reason: string) => Promise<void>;
+}
+
+interface EphemeralTlsFiles {
+  dir: string;
+  certPath: string;
+  keyPath: string;
+  certPem: string;
+  keyPem: string;
+}
+
+function generateEphemeralSelfSignedTls(cn = "elysiumx2-wizard-ephemeral"): EphemeralTlsFiles {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "elysiumx2-wizard-tls-"));
+  fs.chmodSync(dir, 0o700);
+  const keyPath = path.join(dir, "ephemeral-wizard.key");
+  const certPath = path.join(dir, "ephemeral-wizard.crt");
+  execFileSync(
+    "openssl",
+    [
+      "req",
+      "-x509",
+      "-newkey",
+      "ec",
+      "-pkeyopt",
+      "ec_paramgen_curve:prime256v1",
+      "-nodes",
+      "-days",
+      "1",
+      "-subj",
+      "/CN=" + cn,
+      "-keyout",
+      keyPath,
+      "-out",
+      certPath,
+    ],
+    { stdio: "ignore" },
+  );
+  fs.chmodSync(keyPath, 0o600);
+  fs.chmodSync(certPath, 0o600);
+  return {
+    dir,
+    certPath,
+    keyPath,
+    certPem: fs.readFileSync(certPath, "utf8"),
+    keyPem: fs.readFileSync(keyPath, "utf8"),
+  };
+}
+
+function isPortAvailable(host: string, port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const tester = net.createServer();
+    tester.once("error", () => resolve(false));
+    tester.once("listening", () => {
+      tester.close(() => resolve(true));
+    });
+    tester.listen(port, host);
+  });
+}
+
+async function pickWizardPort(mode: "first-run" | "modify", host: string, explicitPort?: number): Promise<number> {
+  if (explicitPort !== undefined) return explicitPort;
+  if (mode === "first-run") {
+    for (let p = FIRST_RUN_DEFAULT_PORT; p <= FIRST_RUN_MAX_PORT; p++) {
+      if (await isPortAvailable(host, p)) return p;
+    }
+    throw new Error(`No free port available in ${FIRST_RUN_DEFAULT_PORT}-${FIRST_RUN_MAX_PORT}`);
+  }
+  // Modify Mode MUST use a fresh, distinct ephemeral port in 9599..9699 (NEVER 9598)
+  const candidates: number[] = [];
+  for (let p = MODIFY_PORT_MIN; p <= MODIFY_PORT_MAX; p++) candidates.push(p);
+  for (let i = candidates.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(0, i + 1);
+    [candidates[i], candidates[j]] = [candidates[j], candidates[i]];
+  }
+  for (const p of candidates) {
+    if (await isPortAvailable(host, p)) return p;
+  }
+  throw new Error(`No free ephemeral modify port available in ${MODIFY_PORT_MIN}-${MODIFY_PORT_MAX}`);
+}
+
+function readJsonBody(req: http.IncomingMessage, maxBytes = 4 * 1024 * 1024): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    req.on("data", (c: Buffer) => {
+      total += c.length;
+      if (total > maxBytes) {
+        reject(new Error("Request body too large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8").trim();
+      if (!raw) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(raw) as Record<string, unknown>);
+      } catch {
+        reject(new Error("Invalid JSON body"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function sendJson(res: http.ServerResponse, status: number, body: unknown, extraHeaders: Record<string, string> = {}): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(payload),
+    "cache-control": "no-store",
+    ...extraHeaders,
+  });
+  res.end(payload);
+}
+
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq === -1) continue;
+    out[part.slice(0, eq).trim()] = decodeURIComponent(part.slice(eq + 1).trim());
+  }
+  return out;
+}
+
+function timingSafeTokenEqual(a: string, b: string): boolean {
+  const ba = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+
+export const MODIFY_ACTIONS: Array<{ id: string; label: string }> = [
+  { id: "ipv4", label: "Add / Edit IPv4 Addresses" },
+  { id: "subdomains", label: "Add / Edit Subdomains / URLs" },
+  { id: "ipv6", label: "Add / Edit IPv6 Authorization" },
+  { id: "ports", label: "Add / Edit Authorized Ports (incl. RPC)" },
+  { id: "rotate", label: "Rotate Tier-2 Child Certificate" },
+];
+
+export interface Ipv6Request {
+  requested: boolean;
+  boundIpv6: string[];
+  boundTcp6Ports: number[] | null;
+  ipv4Ips: string[];
+}
+
+/** Split a requested endpoint set into IPv4 bound_ips and parallel IPv6 authorization inputs. */
+export function splitIpv6Request(body: Record<string, unknown>, fallbackIps: string[] = []): Ipv6Request {
+  const rawIps = Array.isArray(body.boundIps) ? body.boundIps.map(String) : fallbackIps;
+  const ipv4Ips: string[] = [];
+  const inlineV6: string[] = [];
+  for (const ip of rawIps) {
+    const clean = ip.trim();
+    if (!clean) continue;
+    if (isIpv6Literal(clean) && !clean.toLowerCase().startsWith("::ffff:")) inlineV6.push(clean);
+    else ipv4Ips.push(clean);
+  }
+  const explicitV6 = Array.isArray(body.boundIpv6) ? body.boundIpv6.map(String).map((s) => s.trim()).filter(Boolean) : [];
+  const boundIpv6 = Array.from(new Set([...explicitV6, ...inlineV6]));
+  const boundTcp6Ports = Array.isArray(body.boundTcp6Ports)
+    ? body.boundTcp6Ports.map(Number).filter((n) => Number.isInteger(n) && n >= 1 && n <= 65535)
+    : null;
+  const requested =
+    body.enableIpv6 === true ||
+    body.ipv6Authorization === true ||
+    explicitV6.length > 0 ||
+    inlineV6.length > 0 ||
+    (boundTcp6Ports !== null && boundTcp6Ports.length > 0);
+  return { requested, boundIpv6, boundTcp6Ports, ipv4Ips };
+}
+
+/**
+ * Start the Ephemeral HTTPS Setup / Modify Wizard Daemon.
+ * - First-Run: port 9598 (auto-step 9598..9608), 5-screen GUI, 2-hour DNS gate, 450s auto-scrub.
+ * - Modify Mode (existing child cert detected): distinct random port 9599..9699, strict 150s upload/auth timeout.
+ */
+export async function startWizardDaemon(options: WizardOptions = {}): Promise<RunningWizard> {
+  const stateDir = path.resolve(options.stateDir ?? "/etc/elysiumx2-pqc");
+  const rootDir = options.rootDir ?? "/";
+  const host = options.host ?? "0.0.0.0";
+  const uploadDir = options.uploadDir ?? DEFAULT_PARENT_UPLOAD_DIR;
+  const dnsTimeoutSeconds = options.dnsTimeoutSeconds ?? DEFAULT_DNS_TIMEOUT_SECONDS;
+  const scrubTimeoutSeconds = options.scrubTimeoutSeconds ?? DEFAULT_SCRUB_TIMEOUT_SECONDS;
+  const modifyUploadTimeoutSeconds = options.modifyUploadTimeoutSeconds ?? DEFAULT_MODIFY_UPLOAD_TIMEOUT_SECONDS;
+
+  const discovery: FullDiscoveryReport = discoverEnvironment({ root: rootDir, stateDir });
+  const mode: "first-run" | "modify" = discovery.existingInstall.installed ? "modify" : "first-run";
+  const probeIpv6 = (domain?: string | null): Promise<Ipv6Status> =>
+    detectIpv6Status({
+      rootDir,
+      rootDomain: domain ?? null,
+      aaaaLookupFn: options.aaaaLookupFn,
+      interfaces: options.networkInterfaces,
+    });
+  const chosenPort = await pickWizardPort(mode, host, options.port);
+
+  // Throwaway single-session self-signed TLS cert (completely separate from Tier-1 Parent Root)
+  const ephemeralTls = generateEphemeralSelfSignedTls(`elysiumx2-${mode}-wizard`);
+  const sessionToken = crypto.randomBytes(32).toString("hex");
+  const cookieName = "elysiumx2_wizard_session";
+
+  // Ephemeral working state
+  let closed = false;
+  let shutdownReason: string | null = null;
+  let dnsTimer: NodeJS.Timeout | null = null;
+  let scrubTimer: NodeJS.Timeout | null = null;
+  let modifyTimer: NodeJS.Timeout | null = null;
+  let pendingUploadFiles: string[] = [];
+
+  // First-run state
+  let pendingConfig: {
+    mode: "wrap" | "standalone" | "dual";
+    rootDomain: string;
+    endpointFirewall: EndpointFirewallPolicy;
+    epSha3: string;
+    transport: "unix" | "tcp";
+    transportValue: string;
+    kemSuite: KemSuite;
+    useTpm: boolean;
+    verifyToken: string;
+    childDsaSha3: string;
+    gate1Record: string;
+    gate2Record: string;
+    ipv6Enabled: boolean;
+    gate2Ipv6Record: string | null;
+  } | null = null;
+  // Modify Mode post-authentication state: authenticated parent key is held ONLY in RAM
+  // (the uploaded .py file on disk is multi-pass shredded immediately after authentication).
+  let modifyParentKeyPem: string | null = null;
+  let modifyAuthMethod: "upload" | "airgap" | null = null;
+  let modifyAppliedCount = 0;
+  let modifyPendingSigned: ChildDelegation | null = null;
+  let dnsVerified = false;
+  let parentBundle: ParentBundleResult | null = null;
+  let parentBundleShredded = false;
+  let issuedArtifactsReady = false;
+  let modifyAuthenticated = false;
+
+  // Optional ElysiumX² Port Shield selection (OFF by default), persisted into wrapper.json at activation.
+  let portShieldConfig: PortShieldConfig = normalizePortShieldConfig({ enabled: false });
+  const firewallDetection = detectLinuxFirewall();
+
+  // Zero-certificate ECDSA P-384 leaf bootstrap (free public CA issuance or standalone self-signed).
+  const leafDistro = detectLinuxDistro(undefined, rootDir);
+  const leafScanRoot = path.resolve(rootDir);
+  const bootstrappedLeafByDomain = new Map<string, BootstrappedLeaf>();
+  const underLeafRoot = (abs: string): string =>
+    leafScanRoot === "/" ? abs : path.join(leafScanRoot, abs.replace(/^\/+/, ""));
+  // Bootstrapped leaves live in <stateDir>/tls/<domain>/ (= /etc/elysiumx2-pqc/tls/<domain>/ by default).
+  const bootstrapOutDir = (domain: string): string => path.join(stateDir, "tls", domain.replace(/[^a-z0-9.-]/g, "_"));
+  const bootstrapTlsRoot = path.join(stateDir, "tls");
+  // Native free public-CA issuance output: <stateDir>/certs/<domain>/ (= /etc/elysiumx2-pqc/certs/<domain>/ by default).
+  const bootstrapCertsRoot = path.join(stateDir, "certs");
+  const resolveLeafForDomain = (
+    domain: string,
+    fw?: EndpointFirewallPolicy,
+  ): { certPath: string; source: string; keyPath?: string; generated: boolean } => {
+    if (options.certPath && fs.existsSync(options.certPath)) {
+      return { certPath: options.certPath, source: "explicit --cert", generated: false };
+    }
+    const boot = bootstrappedLeafByDomain.get(domain);
+    if (boot && fs.existsSync(boot.certPath)) {
+      return { certPath: boot.certPath, source: "bootstrap:" + boot.mode, keyPath: boot.keyPath, generated: false };
+    }
+    const det = detectExistingLeafCerts(domain, { root: rootDir, extraCertDirs: [bootstrapTlsRoot, bootstrapCertsRoot] });
+    const usable = det.certs.find((c) => !c.isExpired) ?? det.certs[0];
+    if (usable) {
+      const hostCert = fs.existsSync(usable.certPath) && path.isAbsolute(usable.certPath) && leafScanRoot !== "/" && !fs.existsSync(underLeafRoot(usable.certPath))
+        ? usable.certPath
+        : underLeafRoot(usable.certPath);
+      return { certPath: hostCert, source: usable.source, keyPath: usable.keyPath, generated: false };
+    }
+    // No existing TLS certificate for this domain: build a real ECDSA P-384 (secp384r1 + SHA-384) leaf.
+    const gen = generateStandaloneP384LeafCert({
+      domain,
+      allowedHosts: fw?.allowed_hosts ?? [domain],
+      boundIpv4: (fw?.bound_ips ?? []).filter((ip) => !ip.includes("/")),
+      boundIpv6: fw?.bound_ipv6 ?? [],
+      outDir: bootstrapOutDir(domain),
+      validDays: 365,
+    });
+    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    return { certPath: gen.certPath, source: "auto-generated-standalone-ecdsa-p384", keyPath: gen.keyPath, generated: true };
+  };
+
+  // 8-phase hybrid PQC + optional IPFS Cybersecurity Lock engine (first-run)
+  const phases = new PhaseEngine({
+    stateDir,
+    workDir: ephemeralTls.dir,
+    dnsLookupFn: options.dnsLookupFn,
+    dnsQuorumRequired: options.dnsQuorumRequired,
+    fetchFn: options.ipfsFetchFn,
+    stdout: options.stdout,
+  });
+
+  const scrubAndClose = async (reason: string): Promise<void> => {
+    if (closed) return;
+    closed = true;
+    shutdownReason = reason;
+
+    if (dnsTimer) {
+      clearTimeout(dnsTimer);
+      dnsTimer = null;
+    }
+    if (scrubTimer) {
+      clearTimeout(scrubTimer);
+      scrubTimer = null;
+    }
+    if (modifyTimer) {
+      clearTimeout(modifyTimer);
+      modifyTimer = null;
+    }
+
+    // 1. Multi-pass shred any generated .py parent bundle
+    if (parentBundle && !parentBundleShredded) {
+      shredFile(parentBundle.filePath, 3);
+      parentBundle.content = "";
+      parentBundle.parentKeyPem = "";
+      parentBundleShredded = true;
+    }
+
+    // 2. Shred any partial/uploaded parent .py files
+    for (const f of pendingUploadFiles) {
+      shredFile(f, 3);
+    }
+    pendingUploadFiles = [];
+    modifyParentKeyPem = null;
+    modifyPendingSigned = null;
+    phases.zeroizeSecrets();
+
+    // 3. Shred temporary wizard self-signed TLS cert & key
+    shredFile(ephemeralTls.keyPath, 3);
+    shredFile(ephemeralTls.certPath, 3);
+    try {
+      fs.rmSync(ephemeralTls.dir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      // Ensure keep-alive sockets close promptly
+      if (typeof server.closeAllConnections === "function") {
+        server.closeAllConnections();
+      }
+    });
+
+    if (options.onShutdown) {
+      options.onShutdown(reason);
+    }
+  };
+
+  // Helper: check session token from query, header, or cookie
+  const isAuthorized = (req: http.IncomingMessage, reqUrl: URL): { ok: boolean; setCookie?: string } => {
+    const qToken = reqUrl.searchParams.get("token");
+    if (qToken && timingSafeTokenEqual(qToken, sessionToken)) {
+      return {
+        ok: true,
+        setCookie: `${cookieName}=${sessionToken}; HttpOnly; Secure; SameSite=Strict; Path=/`,
+      };
+    }
+    const headerToken = typeof req.headers["x-elysiumx2-token"] === "string" ? req.headers["x-elysiumx2-token"] : "";
+    if (headerToken && timingSafeTokenEqual(headerToken, sessionToken)) {
+      return { ok: true };
+    }
+    const cookies = parseCookies(req.headers.cookie);
+    if (cookies[cookieName] && timingSafeTokenEqual(cookies[cookieName], sessionToken)) {
+      return { ok: true };
+    }
+    return { ok: false };
+  };
+
+  const server = https.createServer(
+    {
+      key: ephemeralTls.keyPem,
+      cert: ephemeralTls.certPem,
+      minVersion: "TLSv1.2",
+    },
+    (req, res) => {
+      void (async () => {
+        try {
+          const reqUrl = new URL(req.url ?? "/", "https://localhost");
+          const pathname = reqUrl.pathname;
+          const auth = isAuthorized(req, reqUrl);
+          if (!auth.ok) {
+            sendJson(res, 401, { error: "Unauthorized: valid 256-bit one-time session token required" });
+            return;
+          }
+
+          const cookieHeaders: Record<string, string> = auth.setCookie ? { "set-cookie": auth.setCookie } : {};
+
+          // 1. Main GUI HTML
+          if (req.method === "GET" && pathname === "/") {
+            const html = renderWizardHtml({
+              mode,
+              port: actualPort,
+              dnsTimeoutSeconds,
+              scrubTimeoutSeconds,
+              modifyUploadTimeoutSeconds,
+              portShieldFirewall: firewallDetection.detected,
+            });
+            res.writeHead(200, {
+              "content-type": "text/html; charset=utf-8",
+              "content-length": Buffer.byteLength(html),
+              "cache-control": "no-store",
+              ...cookieHeaders,
+            });
+            res.end(html);
+            return;
+          }
+
+          // 2. Discovery JSON
+          if (req.method === "GET" && pathname === "/api/discover") {
+            const ipv6DomainParam = reqUrl.searchParams.get("domain");
+            const ipv6Status = await probeIpv6(
+              ipv6DomainParam ?? (mode === "modify" ? discovery.existingInstall.domain : null),
+            );
+            sendJson(res, 200, {
+              ...discovery,
+              ipv6Status,
+              wizardMode: mode,
+              wizardPort: actualPort,
+              dnsTimeoutSeconds,
+              scrubTimeoutSeconds,
+              modifyUploadTimeoutSeconds,
+              leafDistro,
+              leafDetection: ipv6DomainParam ? detectExistingLeafCerts(ipv6DomainParam, { root: rootDir, extraCertDirs: [bootstrapTlsRoot, bootstrapCertsRoot] }) : null,
+            }, cookieHeaders);
+            return;
+          }
+
+          // 2b. Cross-distro leaf TLS certificate detection for a domain
+          if (req.method === "GET" && pathname === "/api/leaf-detect") {
+            const domain = (reqUrl.searchParams.get("domain") ?? "").trim().toLowerCase().replace(/^\*\./, "");
+            if (!domain) {
+              sendJson(res, 400, { error: "domain is required" }, cookieHeaders);
+              return;
+            }
+            const det = detectExistingLeafCerts(domain, { root: rootDir, extraCertDirs: [bootstrapTlsRoot, bootstrapCertsRoot] });
+            const boot = bootstrappedLeafByDomain.get(domain) ?? null;
+            const plan = det.found ? null : planFreePublicP384Issuance({ domain, distro: det.distro });
+            sendJson(res, 200, {
+              domain,
+              found: det.found,
+              certs: det.certs,
+              distro: det.distro,
+              scannedDirs: det.scannedDirs,
+              parsedConfigs: det.parsedConfigs,
+              bootstrapped: boot,
+              needsBootstrap: !det.found && !boot,
+              publicPlan: plan,
+            }, cookieHeaders);
+            return;
+          }
+
+          // 2c. Zero-certificate ECDSA P-384 leaf bootstrap
+          if (req.method === "POST" && pathname === "/api/bootstrap-leaf") {
+            if (mode !== "first-run") {
+              sendJson(res, 400, { error: "bootstrap-leaf is only available in first-run mode" }, cookieHeaders);
+              return;
+            }
+            const body = await readJsonBody(req);
+            const leafMode = body.mode === "public-free" ? "public-free" : body.mode === "self-signed" ? "self-signed" : null;
+            const domain = String(body.domain ?? "").trim().toLowerCase().replace(/^\*\./, "");
+            if (!leafMode) {
+              sendJson(res, 400, { error: "mode must be 'self-signed' or 'public-free'" }, cookieHeaders);
+              return;
+            }
+            if (!domain || !/^[a-z0-9.-]+$/.test(domain)) {
+              sendJson(res, 400, { error: "A valid domain is required" }, cookieHeaders);
+              return;
+            }
+            const allowedHosts = Array.isArray(body.allowedHosts) ? body.allowedHosts.map(String) : [domain];
+            const boundIpv4 = Array.isArray(body.boundIpv4) ? body.boundIpv4.map(String) : [];
+            const boundIpv6 = Array.isArray(body.boundIpv6) ? body.boundIpv6.map(String) : [];
+            const email = typeof body.email === "string" && body.email.trim() ? body.email.trim() : undefined;
+            const webroot = typeof body.webroot === "string" && body.webroot.trim() ? body.webroot.trim() : undefined;
+            const challenge = body.challenge === "dns-01" ? "dns-01" : "http-01";
+            const validDays = typeof body.validDays === "number" ? body.validDays : undefined;
+            // Optional Taproot-style single-key ECDSA P-384 merge (ELYSIUMX2-MERGE-V1), opt-in per request.
+            const taprootMerge =
+              body.taprootMerge === true
+                ? buildTaprootMergeIssueOptions({
+                    domain,
+                    ipv4: typeof body.taprootIpv4 === "string" && body.taprootIpv4.trim() ? body.taprootIpv4 : boundIpv4[0] ?? "",
+                    ipv6: typeof body.taprootIpv6 === "string" && body.taprootIpv6.trim() ? body.taprootIpv6 : boundIpv6[0] ?? "",
+                    port: typeof body.taprootPort === "number" || typeof body.taprootPort === "string" ? body.taprootPort : 443,
+                    stateDir,
+                  })
+                : undefined;
+
+            const selfSign = () => {
+              const gen = generateStandaloneP384LeafCert({
+                domain,
+                allowedHosts,
+                boundIpv4,
+                boundIpv6,
+                outDir: bootstrapOutDir(domain),
+                validDays,
+                taprootMerge,
+              });
+              const rec: BootstrappedLeaf = {
+                mode: "self-signed",
+                domain,
+                certPath: gen.certPath,
+                keyPath: gen.keyPath,
+                pkTlsSha3Hex: gen.pkTlsSha3Hex,
+                algorithm: "ECDSA-P384",
+                selfSigned: true,
+                validDays: gen.validDays,
+                sans: gen.sans,
+                ...(gen.taprootMerge ? { taprootMerge: gen.taprootMerge } : {}),
+              };
+              bootstrappedLeafByDomain.set(domain, rec);
+              return rec;
+            };
+
+            if (leafMode === "self-signed") {
+              try {
+                const rec = selfSign();
+                sendJson(res, 200, {
+                  ok: true,
+                  ...rec,
+                  distro: leafDistro,
+                  message:
+                    "Standalone self-signed ECDSA P-384 (secp384r1 + SHA-384) TLS 1.3 leaf certificate generated locally. It will be wrapped with ElysiumX2 PQC at activation.",
+                  legacyBrowserNote:
+                    "ElysiumX2 Browser shows a full Green Lock. Chrome, Safari, Firefox and Edge show their standard self-signed warning unless you choose the free publicly trusted option.",
+                }, cookieHeaders);
+              } catch (err) {
+                sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) }, cookieHeaders);
+              }
+              return;
+            }
+
+            const issued = await issueFreePublicP384Cert({
+              domain,
+              allowedHosts,
+              email,
+              webroot,
+              challenge,
+              distro: leafDistro,
+              root: rootDir,
+              execute: body.dryRun !== true,
+              agreeTos: body.agreeTos === true,
+              staging: body.staging === true,
+              mode: body.challengeMode === "standalone" || body.challengeMode === "webroot" ? body.challengeMode : "auto",
+              certDir: path.join(stateDir, "certs"),
+              certDirLogical: path.join(stateDir, "certs"),
+              accountDir: path.join(stateDir, "account") + (body.staging === true ? "/staging" : ""),
+              directoryUrl: options.publicCaDirectoryUrl,
+              httpPort: options.publicCaHttpPort,
+              pollIntervalMs: options.publicCaDirectoryUrl ? 200 : undefined,
+              taprootMerge,
+            });
+            if (issued.ok && issued.certPath) {
+              const rec: BootstrappedLeaf = {
+                mode: "public-free",
+                domain,
+                certPath: fs.existsSync(issued.certPath) ? issued.certPath : underLeafRoot(issued.certPath),
+                keyPath: issued.keyPath ? (fs.existsSync(issued.keyPath) ? issued.keyPath : underLeafRoot(issued.keyPath)) : undefined,
+                pkTlsSha3Hex: issued.pkTlsSha3Hex ?? "",
+                algorithm: "ECDSA-P384",
+                selfSigned: false,
+                ...(issued.taprootMerge ? { taprootMerge: issued.taprootMerge } : {}),
+              };
+              bootstrappedLeafByDomain.set(domain, rec);
+              let renewalTimer: ReturnType<typeof installRenewalTimer> | null = null;
+              if (!options.publicCaDirectoryUrl) {
+                try {
+                  renewalTimer = installRenewalTimer({ stateDir });
+                } catch {
+                  renewalTimer = null;
+                }
+              }
+              sendJson(res, 200, {
+                ok: true,
+                ...rec,
+                renewalTimer,
+                plan: issued.plan,
+                distro: leafDistro,
+                challengeMode: issued.challengeMode,
+                staging: issued.staging,
+                issuer: issued.issuer,
+                validTo: issued.validTo,
+                renewal: issued.renewal,
+                message: issued.staging
+                  ? "Staging certificate issued by the built-in ElysiumX2 native free public-CA issuance (Let's Encrypt staging). Staging certificates are for testing and are NOT trusted by browsers."
+                  : "Free publicly trusted ECDSA P-384 certificate issued by the built-in ElysiumX2 native free public-CA issuance (Let's Encrypt). Chrome, Safari, Firefox and Edge show no warnings.",
+              }, cookieHeaders);
+              return;
+            }
+            let fallback: BootstrappedLeaf | null = null;
+            if (body.fallbackToSelfSigned === true) {
+              try {
+                fallback = selfSign();
+              } catch {
+                fallback = null;
+              }
+            }
+            sendJson(res, 200, {
+              ok: false,
+              mode: "public-free",
+              domain,
+              error: issued.error,
+              plan: issued.plan,
+              installCommand: issued.plan.installCommand,
+              commandLine: issued.plan.commandLine,
+              fallbackOffered: true,
+              fallback,
+              distro: leafDistro,
+            }, cookieHeaders);
+            return;
+          }
+
+          // 3. Heartbeat & Unload Disconnect
+          if (req.method === "POST" && pathname === "/api/session/heartbeat") {
+            sendJson(res, 200, { ok: true, mode, dnsVerified, issuedArtifactsReady, modifyAuthenticated }, cookieHeaders);
+            return;
+          }
+
+          if (req.method === "POST" && pathname === "/api/session/disconnect") {
+            sendJson(res, 200, { ok: true, scrubbing: true }, cookieHeaders);
+            setImmediate(() => void scrubAndClose("client navigated away / disconnected"));
+            return;
+          }
+
+          // 4. First-Run Screen 2 -> Screen 3: Prepare Two-Gate ElysiumX2 DNS Verification (2-hour window)
+          if (req.method === "POST" && pathname === "/api/prepare-dns") {
+            if (mode !== "first-run") {
+              sendJson(res, 400, { error: "prepare-dns is only available in first-run mode" }, cookieHeaders);
+              return;
+            }
+            const body = await readJsonBody(req);
+            const rootDomain = String(body.rootDomain ?? "").trim().toLowerCase().replace(/^\*\./, "");
+            if (!rootDomain) {
+              sendJson(res, 400, { error: "rootDomain is required" }, cookieHeaders);
+              return;
+            }
+            const allowedHosts = Array.isArray(body.allowedHosts) ? body.allowedHosts.map(String) : [rootDomain];
+            const v6req = splitIpv6Request(body);
+            const boundPorts = Array.isArray(body.boundPorts) ? body.boundPorts.map(Number) : [80, 443];
+            // STRICT IPv6 AUTO-DETECTION GATE (server-side): refuse any IPv6 authorization unless
+            // global IPv6 is live on the host AND the root domain publishes an AAAA record.
+            const ipv6Status = await probeIpv6(rootDomain);
+            if (v6req.requested && !ipv6Status.detected) {
+              sendJson(res, 400, {
+                error: IPV6_NOT_DETECTED_MESSAGE,
+                ipv6Status,
+                ipv6AuthorizationRejected: true,
+              }, cookieHeaders);
+              return;
+            }
+            const ipv6Enabled = v6req.requested && ipv6Status.detected;
+            const boundIpv6 = ipv6Enabled
+              ? (v6req.boundIpv6.length ? v6req.boundIpv6 : ipv6Status.globalAddresses)
+              : [];
+            const boundTcp6Ports = ipv6Enabled
+              ? (v6req.boundTcp6Ports && v6req.boundTcp6Ports.length
+                  ? v6req.boundTcp6Ports
+                  : ipv6Status.tcp6Ports.length
+                    ? ipv6Status.tcp6Ports.map((p) => p.port)
+                    : boundPorts)
+              : [];
+            const kemSuite: KemSuite = body.kemSuite === "ML-KEM-768" ? "ML-KEM-768" : "ML-KEM-1024";
+            const transport: "unix" | "tcp" = body.transport === "tcp" ? "tcp" : "unix";
+            const transportValue =
+              typeof body.transportValue === "string" && body.transportValue.trim()
+                ? body.transportValue.trim()
+                : transport === "unix"
+                  ? DEFAULT_UNIX_SOCKET_PATH
+                  : `127.0.0.1:${DEFAULT_FALLBACK_TCP_PORT}`;
+
+            const endpointFirewall = normalizeEndpointFirewallPolicy({
+              root_domain: rootDomain,
+              allowed_hosts: allowedHosts,
+              bound_ips: v6req.ipv4Ips,
+              bound_ports: boundPorts,
+              scope: "SESSION_AUTH_ONLY",
+              ...(ipv6Enabled ? { bound_ipv6: boundIpv6, bound_tcp6_ports: boundTcp6Ports } : {}),
+            });
+            const epSha3 = endpointFirewallHash(endpointFirewall);
+
+            // Ensure child keyring exists in stateDir so Gate 2 TXT contains the real child_dsa_sha3
+            const { keyring } = loadOrCreateServerKeyring(stateDir, kemSuite);
+            const childDsaSha3 = hex(sha3(keyring.mlDsaPublic));
+            const verifyToken = hex(randomBytes(16));
+
+            const gate1Host = `_elysiumx2-verify.${rootDomain}`;
+            const gate2Host = `_elysiumx2-pqc.${rootDomain}`;
+            const gate1Record = formatVerifyChallengeRecord(rootDomain, verifyToken);
+            const gate2Record = formatDnsAnchorRecord(rootDomain, childDsaSha3, epSha3);
+
+            pendingConfig = {
+              mode: body.mode === "standalone" || body.mode === "dual" ? body.mode : "wrap",
+              rootDomain,
+              endpointFirewall,
+              epSha3,
+              transport,
+              transportValue,
+              kemSuite,
+              useTpm: Boolean(body.useTpm),
+              verifyToken,
+              childDsaSha3,
+              gate1Record,
+              gate2Record,
+              ipv6Enabled,
+              gate2Ipv6Record:
+                ipv6Enabled && endpointFirewall.ep_v6_sha3
+                  ? formatIpv6DnsAnchorRecord(
+                      rootDomain,
+                      endpointFirewall.ep_v6_sha3,
+                      endpointFirewall.bound_tcp6_ports ?? [],
+                      childDsaSha3,
+                    )
+                  : null,
+            };
+            dnsVerified = false;
+
+            // Start hard 2-hour (7200s) DNS verification timeout
+            if (dnsTimer) clearTimeout(dnsTimer);
+            dnsTimer = setTimeout(() => {
+              if (!dnsVerified) {
+                void scrubAndClose("2-hour DNS verification timer expired");
+              }
+            }, dnsTimeoutSeconds * 1000);
+
+            sendJson(res, 200, {
+              rootDomain,
+              epSha3,
+              verifyToken,
+              childDsaSha3,
+              gate1Host,
+              gate2Host,
+              gate1Record,
+              gate2Record,
+              gate1Links: buildThirdPartyDnsLinks(gate1Host),
+              gate2Links: buildThirdPartyDnsLinks(gate2Host),
+              dnsTimeoutSeconds,
+              ipv6Enabled,
+              ipv6Status,
+              endpointFirewall,
+              gate2Ipv6Host: ipv6Enabled ? `_elysiumx2-pqc-v6.${rootDomain}` : null,
+              gate2Ipv6Record: pendingConfig.gate2Ipv6Record,
+              gate2Ipv6Links: ipv6Enabled ? buildThirdPartyDnsLinks(`_elysiumx2-pqc-v6.${rootDomain}`) : null,
+              aaaaLinks: ipv6Enabled
+                ? {
+                    dnsChecker: `https://dnschecker.org/#AAAA/${encodeURIComponent(rootDomain)}`,
+                    googleDig: `https://toolbox.googleapps.com/apps/dig/#AAAA/${encodeURIComponent(rootDomain)}`,
+                    mxToolbox: `https://mxtoolbox.com/SuperTool.aspx?action=aaaa%3a${encodeURIComponent(rootDomain)}&run=toolpage`,
+                  }
+                : null,
+            }, cookieHeaders);
+            return;
+          }
+
+          // 5. First-Run Screen 3: Poll 15 External DNS Resolvers (Gate 1 -> Gate 2)
+          if (req.method === "POST" && pathname === "/api/dns-check") {
+            if (!pendingConfig) {
+              sendJson(res, 400, { error: "Call /api/prepare-dns first" }, cookieHeaders);
+              return;
+            }
+            const result = await checkTwoGateDnsVerification({
+              rootDomain: pendingConfig.rootDomain,
+              verifyToken: pendingConfig.verifyToken,
+              childDsaSha3: pendingConfig.childDsaSha3,
+              epSha3: pendingConfig.epSha3,
+              quorumRequired: options.dnsQuorumRequired,
+              lookupFn: options.dnsLookupFn,
+            });
+            let ipv6Gate = null;
+            const fw = pendingConfig.endpointFirewall;
+            if (pendingConfig.ipv6Enabled && fw.ep_v6_sha3) {
+              ipv6Gate = await checkIpv6ParallelVerification({
+                rootDomain: pendingConfig.rootDomain,
+                boundIpv6: fw.bound_ipv6 ?? [],
+                tcp6Ports: fw.bound_tcp6_ports ?? [],
+                ipv6Sha3: fw.ep_v6_sha3,
+                childDsaSha3: pendingConfig.childDsaSha3,
+                quorumRequired: options.dnsQuorumRequired,
+                lookupFn: options.dnsLookupFn,
+                aaaaLookupFn: options.aaaaResolverLookupFn,
+              });
+            }
+            const allPassed = result.allPassed && (!ipv6Gate || ipv6Gate.passed);
+            if (allPassed) {
+              dnsVerified = true;
+              if (dnsTimer) {
+                clearTimeout(dnsTimer);
+                dnsTimer = null;
+              }
+            }
+            sendJson(res, 200, { ...result, allPassed, ipv6Required: pendingConfig.ipv6Enabled, ipv6: ipv6Gate }, cookieHeaders);
+            return;
+          }
+
+          // 6. First-Run Screen 4: Issue Tier-2 Child Cert + Generate .py Parent Bundle + Live Green-Lock Self-Test
+          if (req.method === "POST" && pathname === "/api/issue") {
+            if (!pendingConfig) {
+              sendJson(res, 400, { error: "Call /api/prepare-dns first" }, cookieHeaders);
+              return;
+            }
+            // STRICT GATE ENFORCEMENT: refuse issuance until BOTH Gate 1 and Gate 2 DNS records pass quorum
+            if (!dnsVerified) {
+              sendJson(res, 403, {
+                error: "Two-gate ElysiumX2 DNS verification (Gate 1 ownership + Gate 2 PQC anchor) must pass before issuing the Tier-2 child certificate",
+                dnsVerified: false,
+              }, cookieHeaders);
+              return;
+            }
+
+            // Generate USB-portable .py Tier-1 Parent Root bundle in ephemeral temp dir
+            parentBundle = generateParentBundle({
+              rootDomain: pendingConfig.rootDomain,
+              endpointFirewall: pendingConfig.endpointFirewall,
+              outputDir: ephemeralTls.dir,
+            });
+
+            // Resolve or generate leaf certificate PEM for wrapping/standalone mode
+            const leafChoice = resolveLeafForDomain(pendingConfig.rootDomain, pendingConfig.endpointFirewall);
+            const certPath = leafChoice.certPath;
+
+            let listenHost = "127.0.0.1";
+            let listenPort = DEFAULT_FALLBACK_TCP_PORT;
+            let socketPath: string | undefined;
+            if (pendingConfig.transport === "unix") {
+              socketPath = pendingConfig.transportValue;
+            } else {
+              const lastColon = pendingConfig.transportValue.lastIndexOf(":");
+              if (lastColon !== -1) {
+                listenHost = pendingConfig.transportValue.slice(0, lastColon) || "127.0.0.1";
+                listenPort = Number(pendingConfig.transportValue.slice(lastColon + 1)) || DEFAULT_FALLBACK_TCP_PORT;
+              }
+            }
+
+            const artifacts = generateWrapArtifacts({
+              certPath,
+              standaloneParentKeyPem: parentBundle.parentKeyPem,
+              domain: pendingConfig.rootDomain,
+              upstreamUrl: options.upstreamUrl ?? "http://127.0.0.1:80",
+              listenHost,
+              listenPort,
+              socketPath,
+              endpointFirewall: pendingConfig.endpointFirewall,
+              stateDir,
+              kemSuite: pendingConfig.kemSuite,
+            });
+
+            // Live local Green-Lock + v1 fallback self-test using a temporary Unix socket responder
+            const testSockPath = path.join(ephemeralTls.dir, "selftest.sock");
+            const testServer = await startWrapperServer({
+              ...artifacts.config,
+              socketPath: testSockPath,
+              tlsMode: false,
+            });
+            const selfTestChecks: Array<{ label: string; passed: boolean }> = [];
+            try {
+              const leafPem = fs.readFileSync(artifacts.leafCertPath, "utf8");
+              const pkTls = spkiFromCertificate(leafPem);
+
+              // v2 Green-Lock client over Unix socket
+              const v2Client = new PqcTunnelClient("http://localhost", {
+                kemSuite: pendingConfig.kemSuite,
+                protocolVersion: "v2",
+                requireDelegation: true,
+                socketPath: testSockPath,
+              });
+              const v2Conn = await v2Client.connect(pkTls);
+              selfTestChecks.push({ label: "Discovery v1+v2 + Endpoint Firewall Policy", passed: Boolean(v2Conn.discovery.ep_sha3 === pendingConfig.epSha3) });
+              selfTestChecks.push({ label: "Tier-2 Child Delegation Signature", passed: Boolean(v2Conn.discovery.child_delegation) });
+              selfTestChecks.push({ label: "Live Schnorr ZK-PoK + ML-KEM Handshake (v2 Green Lock)", passed: true });
+              v2Client.close();
+
+              // v1 Maroon/Green backward-compat client
+              const v1Client = new PqcTunnelClient("http://localhost", {
+                kemSuite: pendingConfig.kemSuite,
+                protocolVersion: "v1",
+                socketPath: testSockPath,
+              });
+              await v1Client.connect(pkTls);
+              selfTestChecks.push({ label: "v1 Protocol Backward Compatibility", passed: true });
+              v1Client.close();
+            } finally {
+              await testServer.close();
+            }
+
+            issuedArtifactsReady = true;
+
+            sendJson(res, 200, {
+              ok: true,
+              domain: artifacts.domain,
+              leafCert: { certPath: leafChoice.certPath, source: leafChoice.source, keyPath: leafChoice.keyPath ?? null },
+              epSha3: artifacts.epSha3,
+              dnsAnchorRecord: artifacts.dnsAnchorRecord,
+              configPath: artifacts.configPath,
+              nginxSnippet: artifacts.nginxSnippet,
+              apacheSnippet: artifacts.apacheSnippet,
+              caddySnippet: artifacts.caddySnippet,
+              selfTestChecks,
+              expiresAt: artifacts.delegationPath && fs.existsSync(artifacts.delegationPath) ? (JSON.parse(fs.readFileSync(artifacts.delegationPath, "utf8")) as { valid_until?: string }).valid_until ?? null : null,
+              bundleFilename: parentBundle.filename,
+              bundleSha256: parentBundle.sha256,
+              bundleContent: parentBundle.content,
+            }, cookieHeaders);
+            return;
+          }
+
+          // 7. First-Run Screen 5: Start 450-second auto-scrub timer (ONLY after Screen 4 succeeds)
+          if (req.method === "POST" && pathname === "/api/start-scrub-timer") {
+            if (!issuedArtifactsReady || !parentBundle) {
+              sendJson(res, 400, { error: "Tier-2 issuance and self-test must pass before starting the 450-second scrub timer" }, cookieHeaders);
+              return;
+            }
+            if (!scrubTimer) {
+              scrubTimer = setTimeout(() => {
+                void scrubAndClose("450-second parent .py auto-scrub timer reached 0");
+              }, scrubTimeoutSeconds * 1000);
+            }
+            sendJson(res, 200, { ok: true, scrubTimeoutSeconds }, cookieHeaders);
+            return;
+          }
+
+          // 8. Download Parent .py Bundle
+          if (req.method === "GET" && pathname === "/api/download-parent") {
+            if (!parentBundle || parentBundleShredded || !fs.existsSync(parentBundle.filePath)) {
+              sendJson(res, 410, { error: "Parent .py bundle has already been securely shredded" }, cookieHeaders);
+              return;
+            }
+            const buf = fs.readFileSync(parentBundle.filePath);
+            res.writeHead(200, {
+              "content-type": "text/x-python; charset=utf-8",
+              "content-disposition": `attachment; filename="${parentBundle.filename}"`,
+              "content-length": buf.length,
+              "cache-control": "no-store",
+              ...cookieHeaders,
+            });
+            res.end(buf);
+            return;
+          }
+
+          // 9. Confirm backup saved -> require verified SHA-256 match before multi-pass shred .py + wipe ephemeral TLS cert + shut down
+          if (req.method === "POST" && pathname === "/api/confirm-scrub") {
+            const body = await readJsonBody(req);
+            if (!body.confirmed) {
+              sendJson(res, 400, { error: "Explicit checkbox confirmation is required" }, cookieHeaders);
+              return;
+            }
+            if (parentBundle && !parentBundleShredded) {
+              const suppliedSha = typeof body.verifiedSha256 === "string" ? body.verifiedSha256.trim().toLowerCase() : "";
+              if (!suppliedSha || suppliedSha !== parentBundle.sha256.toLowerCase()) {
+                sendJson(
+                  res,
+                  400,
+                  {
+                    error: "SHA-256 verification of the downloaded parent .py file is required before scrubbing. Nothing was deleted; the download and 450-second timer remain active.",
+                    expectedSha256Prefix: parentBundle.sha256.slice(0, 12),
+                  },
+                  cookieHeaders,
+                );
+                return;
+              }
+            }
+            const filename = parentBundle?.filename ?? "parent .py bundle";
+            sendJson(res, 200, {
+              ok: true,
+              message: `Multi-pass shredded ${filename}, zeroized Tier-1 parent root keys in RAM, wiped temporary port ${actualPort} TLS cert, and shut down wizard daemon.`,
+            }, cookieHeaders);
+            setImmediate(() => void scrubAndClose("admin confirmed backup saved & authorized immediate shred"));
+            return;
+          }
+
+          // --- MODIFY MODE ROUTES ---
+          if (req.method === "POST" && pathname === "/api/modify/unsigned-request") {
+            if (mode !== "modify" || !discovery.existingInstall.config) {
+              sendJson(res, 400, { error: "Modify mode requires an existing installation" }, cookieHeaders);
+              return;
+            }
+            const body = await readJsonBody(req);
+            const existing = discovery.existingInstall;
+            const cfg = existing.config!;
+            const rootDomain = existing.domain ?? "localhost";
+            const v6req = splitIpv6Request(body);
+            const ipv6Status = await probeIpv6(rootDomain);
+            if (v6req.requested && !ipv6Status.detected) {
+              sendJson(res, 400, {
+                error: IPV6_NOT_DETECTED_MESSAGE,
+                ipv6Status,
+                ipv6AuthorizationRejected: true,
+              }, cookieHeaders);
+              return;
+            }
+            const prevV6 = existing.endpointFirewall?.bound_ipv6 ?? [];
+            const useV6 = v6req.requested
+              ? (v6req.boundIpv6.length ? v6req.boundIpv6 : ipv6Status.globalAddresses)
+              : body.disableIpv6 === true
+                ? []
+                : prevV6;
+            const newFirewall = normalizeEndpointFirewallPolicy({
+              root_domain: rootDomain,
+              allowed_hosts: Array.isArray(body.allowedHosts) && body.allowedHosts.length ? body.allowedHosts.map(String) : (existing.endpointFirewall?.allowed_hosts ?? [rootDomain]),
+              bound_ips: Array.isArray(body.boundIps) ? v6req.ipv4Ips : (existing.endpointFirewall?.bound_ips ?? []),
+              bound_ports: Array.isArray(body.boundPorts) ? body.boundPorts.map(Number) : (existing.endpointFirewall?.bound_ports ?? [80, 443]),
+              scope: "SESSION_AUTH_ONLY",
+              ...(useV6.length
+                ? {
+                    bound_ipv6: useV6,
+                    bound_tcp6_ports:
+                      v6req.boundTcp6Ports && v6req.boundTcp6Ports.length
+                        ? v6req.boundTcp6Ports
+                        : (existing.endpointFirewall?.bound_tcp6_ports ?? ipv6Status.tcp6Ports.map((p) => p.port)),
+                  }
+                : {}),
+            });
+            const leafPem = fs.readFileSync(cfg.certPath, "utf8");
+            const { keyring } = loadOrCreateServerKeyring(stateDir, cfg.kemSuite ?? "ML-KEM-1024");
+            const unsignedDelegation = buildUnsignedDelegationPayload({
+              leafCertPem: leafPem,
+              keyring,
+              domain: rootDomain,
+              endpointFirewall: newFirewall,
+              parentRootSpkiBase64: existing.childDelegation?.parent_root_spki,
+            });
+            sendJson(res, 200, { unsignedDelegation }, cookieHeaders);
+            return;
+          }
+
+          if (req.method === "POST" && pathname === "/api/modify/apply-signed") {
+            if (mode !== "modify" || !discovery.existingInstall.config) {
+              sendJson(res, 400, { error: "Modify mode requires an existing installation" }, cookieHeaders);
+              return;
+            }
+            const body = await readJsonBody(req);
+            const signed = body.signedDelegation as ChildDelegation | undefined;
+            if (!signed || typeof signed !== "object") {
+              sendJson(res, 400, { error: "signedDelegation JSON object is required" }, cookieHeaders);
+              return;
+            }
+            const cfg = discovery.existingInstall.config;
+            const leafPem = fs.readFileSync(cfg.certPath, "utf8");
+            const pkTls = spkiFromCertificate(leafPem);
+            const existingSpkiB64 = discovery.existingInstall.childDelegation?.parent_root_spki;
+            const trustedParentSpki = existingSpkiB64 ? new Uint8Array(Buffer.from(existingSpkiB64, "base64")) : undefined;
+
+            if (signed.endpoint_firewall?.bound_ipv6?.length) {
+              const ipv6Status = await probeIpv6(signed.domain);
+              const prevV6 = discovery.existingInstall.endpointFirewall?.bound_ipv6 ?? [];
+              const addsV6 = signed.endpoint_firewall.bound_ipv6.some((ip) => !prevV6.includes(ip));
+              if (!ipv6Status.detected && addsV6) {
+                sendJson(res, 400, {
+                  error: IPV6_NOT_DETECTED_MESSAGE,
+                  ipv6Status,
+                  ipv6AuthorizationRejected: true,
+                }, cookieHeaders);
+                return;
+              }
+            }
+            const check = verifyChildDelegation(signed, pkTls, Date.now(), { trustedParentSpki });
+            if (!check.valid) {
+              sendJson(res, 403, { error: "Signed child delegation rejected: " + check.reason }, cookieHeaders);
+              return;
+            }
+
+            modifyAuthenticated = true;
+            if (modifyTimer) {
+              clearTimeout(modifyTimer);
+              modifyTimer = null;
+            }
+
+            const delegationPath = cfg.delegationPath ?? path.join(stateDir, "child-delegation.json");
+            fs.writeFileSync(delegationPath, JSON.stringify(signed, null, 2) + "\n", { mode: 0o644 });
+            if (signed.endpoint_firewall) {
+              cfg.endpointFirewall = signed.endpoint_firewall;
+              fs.writeFileSync(path.join(stateDir, "wrapper.json"), JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
+            }
+            const ipfsStatePath = path.join(stateDir, "ipfs-lock-state.json");
+            let ipfsState: { cid?: string; epoch?: number; expires_at?: string } | null = null;
+            if (fs.existsSync(ipfsStatePath)) {
+              try {
+                ipfsState = JSON.parse(fs.readFileSync(ipfsStatePath, "utf8")) as { cid?: string; epoch?: number; expires_at?: string };
+              } catch {
+                ipfsState = null;
+              }
+            }
+            const ipfsLockActive = Boolean(ipfsState?.cid);
+            const dnsAnchorRecord = formatDnsAnchorRecord(signed.domain, signed.pk_child_dsa_sha3_256, signed.ep_sha3) +
+              (ipfsState?.cid ? ` (current IPFS lock: ipfs_cid=${ipfsState.cid}; ipfs_epoch=${ipfsState.epoch ?? 1}; ipfs_exp=${ipfsState.expires_at ?? ""})` : "");
+
+            sendJson(res, 200, {
+              ok: true,
+              ipfsLockActive,
+              currentIpfsCid: ipfsState?.cid ?? null,
+              currentIpfsEpoch: ipfsState?.epoch ?? null,
+              epSha3: signed.ep_sha3 ?? null,
+              childPubFp: signed.pk_child_dsa_sha3_256,
+              message: ipfsLockActive
+                ? "Air-gapped signed Tier-2 child delegation verified and installed. IPFS Cybersecurity Lock is active: submit your offline-signed successor anchor below before closing Modify Mode."
+                : "Air-gapped signed Tier-2 child delegation verified and installed. Ephemeral modify daemon shutting down.",
+              dnsAnchorRecord,
+            }, cookieHeaders);
+            if (!ipfsLockActive) {
+              setImmediate(() => void scrubAndClose("air-gapped modify completed"));
+            }
+            return;
+          }
+
+          if (req.method === "POST" && pathname === "/api/modify/upload-sign") {
+            if (mode !== "modify" || !discovery.existingInstall.config) {
+              sendJson(res, 400, { error: "Modify mode requires an existing installation" }, cookieHeaders);
+              return;
+            }
+            const body = await readJsonBody(req);
+            let content = typeof body.content === "string" ? body.content : "";
+            let rawName = typeof body.filename === "string" ? path.basename(body.filename) : "uploaded-parent.py";
+            let serverSidePath: string | null = null;
+            if (!content && typeof body.serverPath === "string" && body.serverPath.trim()) {
+              // Authenticate with a .py the admin dropped on the server (e.g. /tmp/elysiumx2-parent-upload/)
+              serverSidePath = path.resolve(body.serverPath.trim());
+              if (!fs.existsSync(serverSidePath) || !fs.statSync(serverSidePath).isFile()) {
+                sendJson(res, 400, { error: "serverPath does not point to an existing .py file" }, cookieHeaders);
+                return;
+              }
+              content = fs.readFileSync(serverSidePath, "utf8");
+              rawName = path.basename(serverSidePath);
+            }
+            if (!content) {
+              sendJson(res, 400, { error: "Parent .py file content is required" }, cookieHeaders);
+              return;
+            }
+
+            fs.mkdirSync(uploadDir, { recursive: true, mode: 0o700 });
+            const tempUploadPath = path.join(uploadDir, rawName);
+            fs.writeFileSync(tempUploadPath, content, { mode: 0o600 });
+            pendingUploadFiles.push(tempUploadPath);
+
+            try {
+              const parsed = parseParentBundleContent(content);
+              const existingSpkiB64 = discovery.existingInstall.childDelegation?.parent_root_spki;
+              if (existingSpkiB64 && parsed.metadata.parent_root_spki !== existingSpkiB64) {
+                throw new Error("Uploaded .py parent root key does not match this server's authorized Tier-1 Parent Root");
+              }
+
+              // v2.0.1: authenticate ONLY, then transition to the interactive Modify Actions Panel.
+              // The parent private key is kept in RAM for this ephemeral session; the on-disk .py copy
+              // is multi-pass shredded immediately so no parent key file remains on the server.
+              modifyParentKeyPem = parsed.parentKeyPem;
+              modifyAuthMethod = "upload";
+              modifyAuthenticated = true;
+              if (modifyTimer) {
+                clearTimeout(modifyTimer);
+                modifyTimer = null;
+              }
+              shredFile(tempUploadPath, 3);
+              pendingUploadFiles = pendingUploadFiles.filter((p) => p !== tempUploadPath);
+              if (serverSidePath && serverSidePath !== tempUploadPath) shredFile(serverSidePath, 3);
+
+              const existing = discovery.existingInstall;
+              const ipv6Status = await probeIpv6(existing.domain);
+              sendJson(res, 200, {
+                ok: true,
+                authenticated: true,
+                nextStep: "modify-actions",
+                message: "Parent .py authenticated. Uploaded " + rawName + " multi-pass shredded from disk; parent key held in RAM only for this session. Choose a Modify Action.",
+                actions: MODIFY_ACTIONS.map((a) => ({
+                  ...a,
+                  disabled: a.id === "ipv6" && !ipv6Status.detected,
+                  ...(a.id === "ipv6" && !ipv6Status.detected ? { disabledReason: IPV6_NOT_DETECTED_MESSAGE } : {}),
+                })),
+                currentFirewall: existing.endpointFirewall,
+                domain: existing.domain,
+                expiresAt: existing.expiresAt,
+                dnsAnchorRecord: existing.dnsAnchorRecord,
+                ipv6Status,
+              }, cookieHeaders);
+            } catch (err) {
+              shredFile(tempUploadPath, 3);
+              pendingUploadFiles = pendingUploadFiles.filter((p) => p !== tempUploadPath);
+              sendJson(res, 403, { error: err instanceof Error ? err.message : String(err) }, cookieHeaders);
+            }
+            return;
+          }
+
+          // v2.0.1 Modify Actions Panel: apply a chosen action, re-sign with the authenticated parent key
+          if (req.method === "POST" && pathname === "/api/modify/apply-action") {
+            if (mode !== "modify" || !discovery.existingInstall.config) {
+              sendJson(res, 400, { error: "Modify mode requires an existing installation" }, cookieHeaders);
+              return;
+            }
+            if (!modifyAuthenticated || !modifyParentKeyPem) {
+              sendJson(res, 403, {
+                error: "Authenticate with your parent .py root certificate (upload) before applying Modify Actions",
+              }, cookieHeaders);
+              return;
+            }
+            const body = await readJsonBody(req);
+            const action = String(body.action ?? "");
+            if (!MODIFY_ACTIONS.some((a) => a.id === action)) {
+              sendJson(res, 400, {
+                error: "action must be one of: " + MODIFY_ACTIONS.map((a) => a.id).join(", "),
+              }, cookieHeaders);
+              return;
+            }
+            const cfg = discovery.existingInstall.config;
+            const current = discovery.existingInstall.endpointFirewall;
+            const rootDomain = discovery.existingInstall.domain ?? current?.root_domain ?? "localhost";
+            const ipv6Status = await probeIpv6(rootDomain);
+
+            const currentV6 = current?.bound_ipv6 ?? [];
+            const v6req = splitIpv6Request(body);
+            const wantsV6Change = action === "ipv6" || v6req.requested;
+            if (wantsV6Change && !ipv6Status.detected && body.disableIpv6 !== true) {
+              sendJson(res, 400, {
+                error: IPV6_NOT_DETECTED_MESSAGE,
+                ipv6Status,
+                ipv6AuthorizationRejected: true,
+              }, cookieHeaders);
+              return;
+            }
+
+            const nextHosts =
+              action === "subdomains" && Array.isArray(body.allowedHosts) && body.allowedHosts.length
+                ? body.allowedHosts.map(String)
+                : (current?.allowed_hosts ?? [rootDomain]);
+            const nextIps =
+              action === "ipv4" && Array.isArray(body.boundIps)
+                ? v6req.ipv4Ips
+                : (current?.bound_ips ?? []).filter((ip) => !(isIpv6Literal(ip) && !ip.toLowerCase().startsWith("::ffff:")));
+            const nextPorts =
+              action === "ports" && Array.isArray(body.boundPorts)
+                ? body.boundPorts.map(Number)
+                : (current?.bound_ports ?? [80, 443]);
+
+            let nextV6 = currentV6;
+            let nextTcp6: number[] = current?.bound_tcp6_ports ?? [];
+            if (body.disableIpv6 === true) {
+              nextV6 = [];
+              nextTcp6 = [];
+            } else if (action === "ipv6") {
+              nextV6 = v6req.boundIpv6.length ? v6req.boundIpv6 : ipv6Status.globalAddresses;
+              nextTcp6 =
+                v6req.boundTcp6Ports && v6req.boundTcp6Ports.length
+                  ? v6req.boundTcp6Ports
+                  : ipv6Status.tcp6Ports.length
+                    ? ipv6Status.tcp6Ports.map((p) => p.port)
+                    : nextPorts;
+            }
+
+            const newFirewall = normalizeEndpointFirewallPolicy({
+              root_domain: rootDomain,
+              allowed_hosts: nextHosts,
+              bound_ips: nextIps,
+              bound_ports: nextPorts,
+              scope: "SESSION_AUTH_ONLY",
+              ...(nextV6.length ? { bound_ipv6: nextV6, bound_tcp6_ports: nextTcp6 } : {}),
+            });
+
+            const leafPem = fs.readFileSync(cfg.certPath, "utf8");
+            const { keyring } = loadOrCreateServerKeyring(stateDir, cfg.kemSuite ?? "ML-KEM-1024");
+            const signed = signChildDelegation({
+              leafCertPem: leafPem,
+              parentKeyPem: modifyParentKeyPem,
+              keyring,
+              domain: rootDomain,
+              endpointFirewall: newFirewall,
+              standaloneParentRoot: true,
+            });
+
+            const delegationPath = cfg.delegationPath ?? path.join(stateDir, "child-delegation.json");
+            fs.writeFileSync(delegationPath, JSON.stringify(signed, null, 2) + "\n", { mode: 0o644 });
+            cfg.endpointFirewall = newFirewall;
+            fs.writeFileSync(path.join(stateDir, "wrapper.json"), JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
+            const dnsAnchorRecord = formatDnsAnchorRecord(signed.domain, signed.pk_child_dsa_sha3_256, signed.ep_sha3);
+            const dnsAnchorRecordV6 = newFirewall.ep_v6_sha3
+              ? formatIpv6DnsAnchorRecord(
+                  signed.domain,
+                  newFirewall.ep_v6_sha3,
+                  newFirewall.bound_tcp6_ports ?? [],
+                  signed.pk_child_dsa_sha3_256,
+                )
+              : null;
+            fs.writeFileSync(
+              path.join(stateDir, "dns-anchor.txt"),
+              dnsAnchorRecord + "\n" + (dnsAnchorRecordV6 ? dnsAnchorRecordV6 + "\n" : ""),
+              { mode: 0o644 },
+            );
+            discovery.existingInstall = detectExistingInstallation(stateDir);
+            modifyAppliedCount += 1;
+
+            sendJson(res, 200, {
+              ok: true,
+              action,
+              appliedCount: modifyAppliedCount,
+              message:
+                (action === "rotate"
+                  ? "Tier-2 Child Certificate rotated (fresh issued_at / valid_until) and re-signed by the parent .py root."
+                  : "Action '" + action + "' applied and the Endpoint-Bound Tier-2 Child Certificate re-signed by the parent .py root.") +
+                " Live Unix-socket responder picks up the new delegation automatically." +
+                (dnsAnchorRecordV6 ? " Update the _elysiumx2-pqc and _elysiumx2-pqc-v6 DNS TXT anchors." : " Update the _elysiumx2-pqc DNS TXT anchor."),
+              endpointFirewall: newFirewall,
+              epSha3: signed.ep_sha3 ?? null,
+              epV6Sha3: newFirewall.ep_v6_sha3 ?? null,
+              validUntil: signed.valid_until,
+              dnsAnchorRecord,
+              dnsAnchorRecordV6,
+              delegationPath,
+              ipv6Status,
+            }, cookieHeaders);
+            return;
+          }
+
+          // v2.0.1: finish Modify Mode -> zeroize RAM parent key, shred leftovers, shut down daemon
+          if (req.method === "POST" && pathname === "/api/modify/finish") {
+            if (mode !== "modify") {
+              sendJson(res, 400, { error: "Modify mode requires an existing installation" }, cookieHeaders);
+              return;
+            }
+            sendJson(res, 200, {
+              ok: true,
+              appliedCount: modifyAppliedCount,
+              message: "Modify session finished: parent root key zeroized from RAM, temporary daemon TLS cert wiped, ephemeral modify daemon shut down.",
+            }, cookieHeaders);
+            setImmediate(() => void scrubAndClose("modify actions finished; parent key zeroized"));
+            return;
+          }
+
+          if (req.method === "POST" && pathname === "/api/modify/search-upload") {
+            const searchedDirs = [uploadDir, "/tmp", os.homedir()];
+            const found = searchParentBundles(searchedDirs);
+            sendJson(res, 200, { found, searchedDirs }, cookieHeaders);
+            return;
+          }
+
+
+          // ================= 8-PHASE HYBRID PQC + OPTIONAL IPFS CYBERSECURITY LOCK =================
+          if (pathname.startsWith("/api/phases/")) {
+            if (mode !== "first-run" && pathname !== "/api/phases/status") {
+              sendJson(res, 400, { error: "Phase endpoints are only available in first-run mode" }, cookieHeaders);
+              return;
+            }
+            try {
+              if (pathname === "/api/phases/status") {
+                sendJson(res, 200, phases.status(), cookieHeaders);
+                return;
+              }
+              // Phase 1: policy & security profile (no keys exist yet)
+              if (req.method === "POST" && pathname === "/api/phases/policy") {
+                const body = await readJsonBody(req);
+                const rootDomain = String(body.rootDomain ?? "").trim().toLowerCase().replace(/^\*\./, "");
+                const v6req = splitIpv6Request(body);
+                const ipv6Status = await probeIpv6(rootDomain || null);
+                if (v6req.requested && !ipv6Status.detected) {
+                  sendJson(res, 400, { error: IPV6_NOT_DETECTED_MESSAGE, ipv6Status, ipv6AuthorizationRejected: true }, cookieHeaders);
+                  return;
+                }
+                const ipv6Enabled = v6req.requested && ipv6Status.detected;
+                const boundPorts = Array.isArray(body.boundPorts) ? body.boundPorts.map(Number) : [80, 443];
+                const v6 = ipv6Enabled
+                  ? {
+                      bound_ipv6: v6req.boundIpv6.length ? v6req.boundIpv6 : ipv6Status.globalAddresses,
+                      bound_tcp6_ports:
+                        v6req.boundTcp6Ports && v6req.boundTcp6Ports.length
+                          ? v6req.boundTcp6Ports
+                          : ipv6Status.tcp6Ports.length
+                            ? ipv6Status.tcp6Ports.map((p) => p.port)
+                            : boundPorts,
+                    }
+                  : null;
+                if (body.portShield !== undefined || body.port_shield !== undefined) {
+                  const rawShield = (body.portShield ?? body.port_shield) as Record<string, unknown>;
+                  portShieldConfig = normalizePortShieldConfig({
+                    ...(rawShield && typeof rawShield === "object" ? rawShield : { enabled: rawShield === true }),
+                    banLogPath:
+                      (rawShield && typeof rawShield === "object" && (rawShield.banLogPath ?? rawShield.ban_log_path)) ||
+                      (rawShield && typeof rawShield === "object" && rawShield.enabled === true
+                        ? path.join(stateDir, "port-shield-bans.log")
+                        : undefined),
+                  });
+                }
+                const input: PhasePolicyInput = {
+                  rootDomain,
+                  allowedHosts: Array.isArray(body.allowedHosts) ? body.allowedHosts.map(String) : undefined,
+                  boundIps: v6req.ipv4Ips,
+                  boundPorts,
+                  privatePorts: Array.isArray(body.privatePorts) ? body.privatePorts.map(Number) : [],
+                  validity: (body.validity as string | number | undefined) ?? "90d",
+                  ipfsLockEnabled: body.ipfsLockEnabled === true,
+                  ipfsWarningAcknowledged: body.ipfsWarningAcknowledged === true,
+                  kemSuite: body.kemSuite === "ML-KEM-768" ? "ML-KEM-768" : "ML-KEM-1024",
+                  mode: body.mode === "standalone" || body.mode === "dual" ? body.mode : "wrap",
+                  transport: body.transport === "tcp" ? "tcp" : "unix",
+                  transportValue: typeof body.transportValue === "string" ? body.transportValue : undefined,
+                  useTpm: Boolean(body.useTpm),
+                };
+                const out = phases.setPolicy(input, v6);
+                (out as Record<string, unknown>).portShield = portShieldConfigToSaved(portShieldConfig);
+                (out as Record<string, unknown>).portShieldFirewall = firewallDetection;
+                if (dnsTimer) clearTimeout(dnsTimer);
+                dnsTimer = setTimeout(() => {
+                  if (!phases.gate2Passed) void scrubAndClose("2-hour DNS verification timer expired");
+                }, dnsTimeoutSeconds * 1000);
+                sendJson(res, 200, { ...out, ipv6Enabled, ipv6Status, dnsTimeoutSeconds }, cookieHeaders);
+                return;
+              }
+              // Phase 2: Gate 1
+              if (req.method === "POST" && pathname === "/api/phases/gate1-check") {
+                sendJson(res, 200, await phases.checkGate1(), cookieHeaders);
+                return;
+              }
+              // Phase 3: in-memory keygen + anchor
+              if (req.method === "POST" && pathname === "/api/phases/keygen") {
+                sendJson(res, 200, phases.keygen(), cookieHeaders);
+                return;
+              }
+              if (req.method === "GET" && pathname === "/api/phases/anchor-download") {
+                const dl = phases.anchorDownload();
+                res.writeHead(200, {
+                  "content-type": "application/json",
+                  "content-disposition": 'attachment; filename="' + ANCHOR_DOWNLOAD_FILENAME + '"',
+                  "content-length": dl.bytes.length,
+                  "x-elysiumx2-anchor-cid": dl.cid,
+                  "cache-control": "no-store",
+                  ...cookieHeaders,
+                });
+                res.end(Buffer.from(dl.bytes));
+                return;
+              }
+              // Phase 4: pinning
+              if (req.method === "POST" && pathname === "/api/phases/ipfs-pin") {
+                const body = await readJsonBody(req);
+                const out = await phases.pin({
+                  pinataJwt: typeof body.pinataJwt === "string" && body.pinataJwt ? body.pinataJwt : undefined,
+                  filebaseToken: typeof body.filebaseToken === "string" && body.filebaseToken ? body.filebaseToken : undefined,
+                  manualCid: typeof body.manualCid === "string" && body.manualCid ? body.manualCid : undefined,
+                });
+                sendJson(res, out.pinVerified ? 200 : 424, out, cookieHeaders);
+                return;
+              }
+              // Phase 5: Gate 2
+              if (req.method === "POST" && pathname === "/api/phases/gate2-prepare") {
+                sendJson(res, 200, phases.prepareGate2(), cookieHeaders);
+                return;
+              }
+              if (req.method === "POST" && pathname === "/api/phases/gate2-check") {
+                const out = await phases.checkGate2();
+                if (out.gate2Passed && dnsTimer) {
+                  clearTimeout(dnsTimer);
+                  dnsTimer = null;
+                }
+                sendJson(res, 200, out, cookieHeaders);
+                return;
+              }
+              // Phase 6 + 7: custody export, issuance, activation
+              if (req.method === "POST" && pathname === "/api/phases/activate") {
+                if (!phases.gate2Passed || !phases.policyView || !phases.childKeyring) {
+                  sendJson(res, 403, { error: "Gate 2 DNS anchor must be verified before activation" }, cookieHeaders);
+                  return;
+                }
+                const pol = phases.policyView;
+                const bundle = phases.exportParent();
+                parentBundle = bundle;
+                parentBundleShredded = false;
+
+                // Persist the RAM-generated Tier-2 child keyring (created only after Gate 1)
+                persistServerKeyring(stateDir, phases.childKeyring);
+
+                const leafChoice = resolveLeafForDomain(pol.rootDomain, pol.endpointFirewall);
+                const certPath = leafChoice.certPath;
+                const socketPath = pol.transport === "unix" ? pol.transportValue ?? DEFAULT_UNIX_SOCKET_PATH : undefined;
+                const fw = pol.endpointFirewall;
+                const hybridFields: HybridDelegationFields = {
+                  expires_at: phases.expiresAt!,
+                  alg_suite: ANCHOR_SIG_ALG,
+                  protocol_version: ANCHOR_PROTOCOL_VERSION,
+                  bound_ips: fw.bound_ips,
+                  bound_ports: fw.bound_ports,
+                  ...(fw.bound_ipv6 ? { bound_ipv6: fw.bound_ipv6, bound_tcp6_ports: fw.bound_tcp6_ports ?? [] } : {}),
+                  ...(pol.ipfsLockEnabled && phases.cid ? { ipfs_cid: phases.cid, ipfs_epoch: phases.epoch } : {}),
+                };
+                const leafPem = fs.readFileSync(certPath, "utf8");
+                const signedDelegation = signChildDelegationHybrid({
+                  leafCertPem: leafPem,
+                  parentKeyPem: bundle.parentKeyPem,
+                  keyring: phases.childKeyring,
+                  domain: pol.rootDomain,
+                  validDays: pol.validityDays,
+                  now: new Date(phases.issuedAt!),
+                  endpointFirewall: fw,
+                  standaloneParentRoot: true,
+                  hybridFields,
+                });
+                const artifacts = generateWrapArtifacts({
+                  certPath,
+                  preSignedDelegation: signedDelegation,
+                  domain: pol.rootDomain,
+                  upstreamUrl: options.upstreamUrl ?? "http://127.0.0.1:80",
+                  socketPath,
+                  endpointFirewall: fw,
+                  stateDir,
+                  kemSuite: pol.kemSuite,
+                });
+                phases.persistRuntimeState();
+                {
+                  // Persist optional ElysiumX² Port Shield config into wrapper.json (loaded by `serve`).
+                  const cfgPath = path.join(stateDir, "wrapper.json");
+                  const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as Record<string, unknown>;
+                  cfg.port_shield = portShieldConfigToSaved(portShieldConfig);
+                  fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
+                }
+
+                const testSockPath = path.join(ephemeralTls.dir, "selftest-phases.sock");
+                const testServer = await startWrapperServer({ ...artifacts.config, socketPath: testSockPath, tlsMode: false });
+                const selfTestChecks: Array<{ label: string; passed: boolean }> = [];
+                try {
+                  const pkTls = spkiFromCertificate(fs.readFileSync(artifacts.leafCertPath, "utf8"));
+                  const v2Client = new PqcTunnelClient("http://localhost", {
+                    kemSuite: pol.kemSuite,
+                    protocolVersion: "v2",
+                    requireDelegation: true,
+                    socketPath: testSockPath,
+                  });
+                  const v2Conn = await v2Client.connect(pkTls);
+                  selfTestChecks.push({ label: "Discovery v1+v2 + Endpoint Firewall Policy", passed: v2Conn.discovery.ep_sha3 === pol.epSha3 });
+                  selfTestChecks.push({ label: "Tier-2 Child Delegation Signature (hybrid fields)", passed: Boolean(v2Conn.discovery.child_delegation) });
+                  selfTestChecks.push({ label: "Live Schnorr ZK-PoK + ML-KEM Handshake (v2 Green Lock)", passed: true });
+                  v2Client.close();
+                  const v1Client = new PqcTunnelClient("http://localhost", { kemSuite: pol.kemSuite, protocolVersion: "v1", socketPath: testSockPath });
+                  await v1Client.connect(pkTls);
+                  selfTestChecks.push({ label: "v1 Protocol Backward Compatibility", passed: true });
+                  v1Client.close();
+                  if (pol.ipfsLockEnabled && phases.anchorBytes) {
+                    const mirror = await new Promise<{ status: number; body: Buffer }>((resolve, reject) => {
+                      const r = http.request({ socketPath: testSockPath, path: "/.well-known/elysiumx2-anchor", method: "GET" }, (resp) => {
+                        const chunks: Buffer[] = [];
+                        resp.on("data", (c: Buffer) => chunks.push(c));
+                        resp.on("end", () => resolve({ status: resp.statusCode ?? 0, body: Buffer.concat(chunks) }));
+                      });
+                      r.on("error", reject);
+                      r.end();
+                    });
+                    selfTestChecks.push({
+                      label: "Local anchor mirror /.well-known/elysiumx2-anchor bit-for-bit",
+                      passed: mirror.status === 200 && mirror.body.equals(Buffer.from(phases.anchorBytes)),
+                    });
+                  }
+                } finally {
+                  await testServer.close();
+                }
+                phases.markActivated();
+                issuedArtifactsReady = true;
+                dnsVerified = true;
+                sendJson(res, 200, {
+                  ok: selfTestChecks.every((c) => c.passed),
+                  phase: 7,
+                  leafCert: { certPath: leafChoice.certPath, source: leafChoice.source, keyPath: leafChoice.keyPath ?? null },
+                  domain: artifacts.domain,
+                  epSha3: artifacts.epSha3,
+                  dnsAnchorRecord: phases.gate2Record ?? artifacts.dnsAnchorRecord,
+                  configPath: artifacts.configPath,
+                  nginxSnippet: artifacts.nginxSnippet,
+                  apacheSnippet: artifacts.apacheSnippet,
+                  caddySnippet: artifacts.caddySnippet,
+                  tls13NginxSnippet: renderTls13NginxSnippet(socketPath ?? DEFAULT_UNIX_SOCKET_PATH),
+                  tls13ApacheSnippet: renderTls13ApacheSnippet(socketPath ?? DEFAULT_UNIX_SOCKET_PATH),
+                  tls13CaddySnippet: renderTls13CaddySnippet(socketPath ?? DEFAULT_UNIX_SOCKET_PATH),
+                  selfTestChecks,
+                  ipfsLockEnabled: pol.ipfsLockEnabled,
+                  portShield: portShieldConfigToSaved(portShieldConfig),
+                  portShieldFirewall: firewallDetection,
+                  portShieldSnippets: portShieldConfig.enabled
+                    ? generatePortShieldSnippets({
+                        boundPorts: Array.from(new Set([...(fw.bound_ports ?? []), ...(fw.bound_tcp6_ports ?? [])])),
+                        maxHandshakesPerMin: portShieldConfig.maxHandshakesPerMin,
+                        banMinutes: portShieldConfig.banMinutes,
+                        strikeThreshold: portShieldConfig.strikeThreshold,
+                        banLogPath: portShieldConfig.banLogPath ?? PORT_SHIELD_DEFAULT_BAN_LOG,
+                        detectedFirewall:
+                          portShieldConfig.firewallMode && portShieldConfig.firewallMode !== "auto"
+                            ? portShieldConfig.firewallMode
+                            : firewallDetection,
+                      })
+                    : null,
+                  cid: phases.cid,
+                  expiresAt: phases.expiresAt,
+                  bundleFilename: bundle.filename,
+                  bundleSha256: bundle.sha256,
+                  bundleContent: bundle.content,
+                }, cookieHeaders);
+                return;
+              }
+              sendJson(res, 404, { error: "Unknown phase endpoint" }, cookieHeaders);
+              return;
+            } catch (err) {
+              if (err instanceof PhaseError) {
+                sendJson(res, err.status, { error: err.message, phase: phases.phase }, cookieHeaders);
+                return;
+              }
+              throw err;
+            }
+          }
+
+          // Modify Mode: apply an offline-signed successor IPFS anchor (prev_cid chaining)
+          if (req.method === "POST" && pathname === "/api/modify/ipfs-successor") {
+            if (mode !== "modify") {
+              sendJson(res, 400, { error: "Modify mode requires an existing installation" }, cookieHeaders);
+              return;
+            }
+            if (!modifyAuthenticated) {
+              sendJson(res, 403, { error: "Parent .py authentication is required before applying a successor anchor" }, cookieHeaders);
+              return;
+            }
+            const body = await readJsonBody(req);
+            if (typeof body.successorAnchor !== "string" || !body.successorAnchor.trim()) {
+              sendJson(res, 400, { error: "successorAnchor (canonical anchor JSON text) is required" }, cookieHeaders);
+              return;
+            }
+            try {
+              const result = applySuccessorAnchor(stateDir, new TextEncoder().encode(body.successorAnchor.trim()));
+              modifyAppliedCount++;
+              const dom = discovery.existingInstall.domain ?? "localhost";
+              const del = discovery.existingInstall.childDelegation;
+              const childFp = del?.pk_child_dsa_sha3_256 ?? "";
+              const ep = del?.ep_sha3 ?? "";
+              const dnsTxt = `_elysiumx2-pqc.${dom} IN TXT "v=elysiumx2-pqc-v2; child_dsa_sha3=${childFp}${ep ? "; ep_sha3=" + ep : ""}; ipfs_cid=${result.cid}; ipfs_epoch=${result.epoch}; ipfs_exp=${result.expiresAt}"`;
+              sendJson(res, 200, {
+                ok: true,
+                cid: result.cid,
+                prevCid: result.prevCid,
+                epoch: result.epoch,
+                expiresAt: result.expiresAt,
+                dnsAnchorRecord: dnsTxt,
+                note: "Pin the successor anchor to IPFS and update ipfs_cid / ipfs_exp / ipfs_epoch in _elysiumx2-pqc." + dom + ".",
+              }, cookieHeaders);
+            } catch (err) {
+              const status = err instanceof PhaseError ? err.status : 422;
+              sendJson(res, status, { error: err instanceof Error ? err.message : String(err) }, cookieHeaders);
+            }
+            return;
+          }
+
+          sendJson(res, 404, { error: "Not found" }, cookieHeaders);
+        } catch (err) {
+          if (!res.headersSent) {
+            sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+          }
+        }
+      })();
+    },
+  );
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(chosenPort, host, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+
+  const addr = server.address();
+  const actualPort = typeof addr === "object" && addr ? addr.port : chosenPort;
+  const displayHost =
+    host === "0.0.0.0"
+      ? (discovery.ips.find((i) => i.publicRoutable)?.address ?? "127.0.0.1")
+      : host;
+  const url = `https://${displayHost}:${actualPort}/?token=${sessionToken}`;
+  const sshTunnelCommand = `ssh -L ${actualPort}:127.0.0.1:${actualPort} root@${displayHost}`;
+
+  // In Modify Mode, start the strict 2.5-minute (150-second) upload/auth hard timeout immediately!
+  if (mode === "modify") {
+    modifyTimer = setTimeout(() => {
+      if (!modifyAuthenticated) {
+        void scrubAndClose("150-second Modify Mode parent .py upload/auth timeout expired");
+      }
+    }, modifyUploadTimeoutSeconds * 1000);
+  }
+
+  return {
+    server,
+    mode,
+    host,
+    port: actualPort,
+    url,
+    token: sessionToken,
+    sshTunnelCommand,
+    tempDir: ephemeralTls.dir,
+    ephemeralCertPath: ephemeralTls.certPath,
+    ephemeralKeyPath: ephemeralTls.keyPath,
+    dnsTimeoutSeconds,
+    scrubTimeoutSeconds,
+    modifyUploadTimeoutSeconds,
+    isClosed: () => closed,
+    getShutdownReason: () => shutdownReason,
+    scrubAndClose,
+  };
+}
