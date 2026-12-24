@@ -867,6 +867,17 @@ export function recoverInterruptedPromotion(stateDir: string): boolean {
   return recoverInterruptedPromotionDetailed(stateDir).recovered;
 }
 
+/** List `.promoting-*` staged promotion files left in stateDir (evidence of an unfinished promotion). */
+export function listLeftoverPromotingFiles(stateDir: string): string[] {
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(stateDir);
+  } catch {
+    return [];
+  }
+  return names.filter((n) => n.startsWith(".promoting-")).sort();
+}
+
 /**
  * Startup guard for `serve` / wizard: recover an interrupted promotion, and throw if the state is
  * half-promoted or the journal was rejected, so the wrapper never serves a half-promoted state.
@@ -879,6 +890,19 @@ export function recoverPromotionOrRefuse(stateDir: string, context: string): Pro
         (res.reason ? ": " + res.reason : "") +
         ". Inspect promotion-journal.rejected.json / promotion-journal.json as root, restore a consistent state, then restart.",
     );
+  }
+  // Deletion-tamper guard: promotion-journal.json lives in the service-user-writable stateDir, so the
+  // service user could delete it to hide a half-promoted state. The staged `.promoting-*` files are the
+  // evidence of an in-progress promotion: if any remain while NO valid journal exists, refuse to serve.
+  if (res.status === "none") {
+    const leftovers = listLeftoverPromotingFiles(stateDir);
+    if (leftovers.length > 0) {
+      throw new Error(
+        "FAIL_CLOSED: " + context + " refused to start: leftover staged promotion files (" + leftovers.join(", ") +
+          ") exist in " + stateDir + " but promotion-journal.json is missing (it may have been deleted to hide a half-promoted state). " +
+          "Inspect the live runtime files and the .promoting-* files as root, restore a consistent state, remove the leftovers, then restart.",
+      );
+    }
   }
   const rejectedPath = path.join(stateDir, "promotion-journal.rejected.json");
   if (res.status === "none" && fs.existsSync(rejectedPath)) {

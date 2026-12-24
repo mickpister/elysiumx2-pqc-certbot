@@ -164,12 +164,12 @@ describe("Round 3 Independent Audit Remediation", () => {
     });
 
     expect(cmds).not.toContain(`chown -R elysiumx2-pqc:elysiumx2-pqc ${stateDir}`);
-    expect(cmds).toContain(`chown elysiumx2-pqc:elysiumx2-pqc ${stateDir}`);
-    expect(cmds).toContain(`chown elysiumx2-pqc:elysiumx2-pqc ${path.join(stateDir, "wrapper.json")}`);
-    expect(cmds).toContain(`chown -R root:root ${path.join(stateDir, "certs")}`);
+    expect(cmds).toContain(`chown --no-dereference elysiumx2-pqc:elysiumx2-pqc ${stateDir}`);
+    expect(cmds).toContain(`chown --no-dereference elysiumx2-pqc:elysiumx2-pqc ${path.join(stateDir, "wrapper.json")}`);
+    expect(cmds).toContain(`chown -R --no-dereference root:root ${path.join(stateDir, "certs")}`);
     expect(cmds).toContain(`chmod 0700 ${path.join(stateDir, "certs")}`);
-    expect(cmds).toContain(`chown -R root:root ${path.join(stateDir, "account")}`);
-    expect(cmds).toContain(`chown root:root ${path.join(stateDir, "renewal.json")}`);
+    expect(cmds).toContain(`chown -R --no-dereference root:root ${path.join(stateDir, "account")}`);
+    expect(cmds).toContain(`chown --no-dereference root:root ${path.join(stateDir, "renewal.json")}`);
     expect(cmds).toContain("usermod -aG www-data elysiumx2-pqc");
     expect(res.rootProtectedPaths).toContain(path.join(stateDir, "certs"));
 

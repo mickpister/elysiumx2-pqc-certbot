@@ -111,6 +111,48 @@ export function renderTmpfilesConf(options: {
   ].join("\n");
 }
 
+
+/**
+ * Symlink-safe ownership change: opens the path with O_NOFOLLOW (so a symlink planted at the path,
+ * including one swapped in between a check and the chown, is refused with ELOOP instead of followed)
+ * and applies fchown on the opened inode. Returns true when ownership was applied.
+ * Throws on unexpected errors; callers decide whether to warn.
+ */
+export function chownNoFollow(targetPath: string, uid: number, gid: number): boolean {
+  let lst: fs.Stats;
+  try {
+    lst = fs.lstatSync(targetPath);
+  } catch {
+    return false;
+  }
+  if (lst.isSymbolicLink()) return false;
+  const noFollow = (fs.constants as unknown as Record<string, number | undefined>).O_NOFOLLOW ?? 0;
+  let fd: number;
+  try {
+    fd = fs.openSync(targetPath, fs.constants.O_RDONLY | noFollow | (lst.isDirectory() ? fs.constants.O_DIRECTORY ?? 0 : 0));
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ELOOP" || code === "ENOENT") return false;
+    throw err;
+  }
+  try {
+    const fst = fs.fstatSync(fd);
+    if (!fst.isFile() && !fst.isDirectory()) return false;
+    if (fst.uid !== uid || fst.gid !== gid) fs.fchownSync(fd, uid, gid);
+    return true;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function resolveUidGid(user: string, group: string): { uid: number; gid: number } {
+  const uid = Number(execFileSync("id", ["-u", user], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim());
+  const gname = execFileSync("getent", ["group", group], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).split(":")[2];
+  const gid = Number(gname);
+  if (!Number.isInteger(uid) || !Number.isInteger(gid)) throw new Error("could not resolve uid/gid for " + user + ":" + group);
+  return { uid, gid };
+}
+
 export interface RestoreWrapperRuntimeOwnershipResult {
   attempted: boolean;
   serviceUser: string;
@@ -167,14 +209,20 @@ export function restoreWrapperRuntimeOwnership(
 
   const restore = (p: string) => {
     try {
-      const st = fs.lstatSync(p);
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(p);
+      } catch {
+        return;
+      }
       if (st.isSymbolicLink()) {
         result.warnings.push("skip symlink " + p);
         return;
       }
       if (st.uid !== uid || st.gid !== gid) {
-        fs.chownSync(p, uid, gid);
-        result.restoredPaths.push(p);
+        // O_NOFOLLOW + fchown: never follows a symlink swapped in after the lstat check above.
+        if (chownNoFollow(p, uid, gid)) result.restoredPaths.push(p);
+        else result.warnings.push("skip symlink " + p);
       }
     } catch (err) {
       const msg = "restore ownership " + p + " failed: " + (err instanceof Error ? err.message : String(err));
@@ -302,33 +350,92 @@ export function provisionServiceUser(options: {
   const rootProtectedPaths: string[] = [];
   const resolvedState = path.resolve(options.stateDir);
 
+  const isRootProc = typeof process.getuid === "function" && process.getuid() === 0;
+  let svcIds: { uid: number; gid: number } | null = null;
+  const resolveSvcIds = (): { uid: number; gid: number } => {
+    if (!svcIds) svcIds = resolveUidGid(serviceUser, serviceGroup);
+    return svcIds;
+  };
+
+  /**
+   * Symlink-safe chown for provisioning. Never follows a symlink at `target` (lstat pre-check +
+   * O_NOFOLLOW open + fchown on the pinned inode as root), so a planted symlink inside stateDir can
+   * never re-own a file outside stateDir. When a custom execFn is supplied and the process is not
+   * root (unit tests), the equivalent `chown --no-dereference` command is routed through execFn.
+   */
+  const safeChownToService = (target: string): boolean => {
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(target);
+    } catch {
+      return false;
+    }
+    if (st.isSymbolicLink()) {
+      warnings.push("skip symlink " + target + " (never chown through symlinks)");
+      return false;
+    }
+    if (isRootProc) {
+      // Keep the provisioning command log observable for callers that inject execFn (unit tests).
+      if (options.execFn) run("chown", ["--no-dereference", serviceUser + ":" + serviceGroup, target]);
+      else commandsRun.push("chown --no-dereference " + serviceUser + ":" + serviceGroup + " " + target);
+      const ids = resolveSvcIds();
+      if (!chownNoFollow(target, ids.uid, ids.gid)) {
+        warnings.push("skip symlink " + target + " (never chown through symlinks)");
+        return false;
+      }
+      return true;
+    }
+    run("chown", ["--no-dereference", serviceUser + ":" + serviceGroup, target]);
+    return true;
+  };
+
   // 1. stateDir top-level ONLY (NEVER recursive chown -R on stateDir!)
   try {
     fs.mkdirSync(resolvedState, { recursive: true, mode: 0o750 });
-    run("chown", [serviceUser + ":" + serviceGroup, resolvedState]);
-    chownedPaths.push(resolvedState);
+    if (safeChownToService(resolvedState)) chownedPaths.push(resolvedState);
   } catch (err) {
     warnings.push("stateDir setup " + resolvedState + " failed: " + (err instanceof Error ? err.message : String(err)));
   }
 
-  // 2. Chown ONLY the explicit wrapper runtime files inside stateDir
+  // 2. Chown ONLY the explicit wrapper runtime files inside stateDir (symlinks are skipped, never followed)
   for (const filename of WRAPPER_RUNTIME_FILES) {
     const filePath = path.join(resolvedState, filename);
-    if (!fs.existsSync(filePath)) continue;
+    let st: fs.Stats;
     try {
-      run("chown", [serviceUser + ":" + serviceGroup, filePath]);
-      chownedPaths.push(filePath);
+      st = fs.lstatSync(filePath);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      warnings.push("skip symlink " + filePath + " (never chown through symlinks)");
+      continue;
+    }
+    if (!st.isFile()) continue;
+    try {
+      if (safeChownToService(filePath)) chownedPaths.push(filePath);
     } catch (err) {
       warnings.push("chown " + filePath + " failed: " + (err instanceof Error ? err.message : String(err)));
     }
   }
 
+  const isSymlinkPath = (p: string): boolean => {
+    try {
+      return fs.lstatSync(p).isSymbolicLink();
+    } catch {
+      return false;
+    }
+  };
+
   // 3. Explicitly enforce root:root 0700 on sensitive subdirectories (certs/, account/, tls/) and 0600 on renewal.json/privkey.pem
   for (const sub of ROOT_ONLY_STATE_SUBDIRS) {
     const subPath = path.join(resolvedState, sub);
-    if (!fs.existsSync(subPath)) continue;
+    if (!fs.existsSync(subPath) && !isSymlinkPath(subPath)) continue;
+    if (isSymlinkPath(subPath)) {
+      warnings.push("skip symlink " + subPath + " (never chown through symlinks)");
+      continue;
+    }
     try {
-      run("chown", ["-R", "root:root", subPath]);
+      run("chown", ["-R", "--no-dereference", "root:root", subPath]);
       run("chmod", ["0700", subPath]);
       rootProtectedPaths.push(subPath);
     } catch (err) {
@@ -336,9 +443,11 @@ export function provisionServiceUser(options: {
     }
   }
   const topRenewal = path.join(resolvedState, "renewal.json");
-  if (fs.existsSync(topRenewal)) {
+  if (isSymlinkPath(topRenewal)) {
+    warnings.push("skip symlink " + topRenewal + " (never chown through symlinks)");
+  } else if (fs.existsSync(topRenewal)) {
     try {
-      run("chown", ["root:root", topRenewal]);
+      run("chown", ["--no-dereference", "root:root", topRenewal]);
       run("chmod", ["0600", topRenewal]);
       rootProtectedPaths.push(topRenewal);
     } catch (err) {

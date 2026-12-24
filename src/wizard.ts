@@ -613,8 +613,38 @@ export async function startWizardDaemon(options: WizardOptions = {}): Promise<Ru
     stdout: options.stdout,
   });
 
+  // Response-flush guard: the hard scrub timer starts immediately at activation, but if it (or any other
+  // scrub trigger) fires while an HTTP response is still being produced/written (e.g. a slow
+  // /api/phases/activate on a loaded CI runner with a short test scrub timeout), destroying the sockets
+  // right away would sever that response mid-write ("socket hang up"). The scrub is therefore deferred
+  // until every in-flight response has fully flushed, bounded by a short hard cap so the scrub
+  // guarantee (RAM zeroization + daemon shutdown) is never weakened or postponed indefinitely.
+  let inFlightResponses = 0;
+  let deferredScrubReason: string | null = null;
+  let deferredScrubCapTimer: NodeJS.Timeout | null = null;
+  const SCRUB_RESPONSE_FLUSH_CAP_MS = 10_000;
+
   const scrubAndClose = async (reason: string): Promise<void> => {
     if (closed) return;
+    if (inFlightResponses > 0) {
+      if (deferredScrubReason === null) {
+        deferredScrubReason = reason;
+        deferredScrubCapTimer = setTimeout(() => {
+          deferredScrubCapTimer = null;
+          const r = deferredScrubReason ?? reason;
+          deferredScrubReason = null;
+          inFlightResponses = 0;
+          void scrubAndClose(r);
+        }, SCRUB_RESPONSE_FLUSH_CAP_MS);
+        deferredScrubCapTimer.unref?.();
+      }
+      return;
+    }
+    if (deferredScrubCapTimer) {
+      clearTimeout(deferredScrubCapTimer);
+      deferredScrubCapTimer = null;
+    }
+    deferredScrubReason = null;
     closed = true;
     shutdownReason = reason;
 
@@ -759,6 +789,21 @@ export async function startWizardDaemon(options: WizardOptions = {}): Promise<Ru
       minVersion: "TLSv1.2",
     },
     (req, res) => {
+      inFlightResponses++;
+      let responseSettled = false;
+      const settleResponse = (): void => {
+        if (responseSettled) return;
+        responseSettled = true;
+        inFlightResponses = Math.max(0, inFlightResponses - 1);
+        if (inFlightResponses === 0 && deferredScrubReason !== null && !closed) {
+          const r = deferredScrubReason;
+          deferredScrubReason = null;
+          // Run after the socket has fully flushed this response.
+          setImmediate(() => void scrubAndClose(r));
+        }
+      };
+      res.once("finish", settleResponse);
+      res.once("close", settleResponse);
       void (async () => {
         try {
           const reqUrl = new URL(req.url ?? "/", "https://localhost");
@@ -2435,6 +2480,20 @@ export async function startWizardDaemon(options: WizardOptions = {}): Promise<Ru
               const childFp = result.childPubFp || activeOrStagedDel?.pk_child_dsa_sha3_256 || "";
               const ep = result.epSha3 || activeOrStagedDel?.ep_sha3 || "";
               const dnsTxt = `_elysiumx2-pqc.${dom} IN TXT "v=elysiumx2-pqc-v2; alg=${ANCHOR_SIG_ALG}; child_dsa_sha3=${childFp}${ep ? "; ep_sha3=" + ep : ""}; ipfs_cid=${result.cid}; ipfs_epoch=${result.epoch}; ipfs_exp=${result.expiresAt}"`;
+              // IPv6 parity: when the staged/active delegation binds IPv6, also return the updated
+              // _elysiumx2-pqc-v6 record carrying the successor ipfs_cid.
+              const gateAFw = activeOrStagedDel?.endpoint_firewall ?? diskDel?.endpoint_firewall ?? null;
+              const dnsAnchorRecordV6 = gateAFw?.ep_v6_sha3
+                ? appendIpfsBindingToDnsRecord(
+                    formatIpv6DnsAnchorRecord(
+                      dom,
+                      gateAFw.ep_v6_sha3,
+                      gateAFw.bound_tcp6_ports ?? [],
+                      childFp || activeOrStagedDel?.pk_child_dsa_sha3_256 || "",
+                    ),
+                    { cid: result.cid, expiresAt: result.expiresAt, epoch: result.epoch },
+                  )
+                : null;
               sendJson(res, 200, {
                 ok: true,
                 staged: result.staged,
@@ -2445,6 +2504,7 @@ export async function startWizardDaemon(options: WizardOptions = {}): Promise<Ru
                 epSha3: ep || null,
                 childPubFp: childFp,
                 dnsAnchorRecord: dnsTxt,
+                dnsAnchorRecordV6,
                 note: result.staged
                   ? "Gate A passed: successor anchor verified and staged. Update _elysiumx2-pqc." + dom + " DNS TXT with this record, then call /api/modify/promote-staged (Gate B) to atomically promote live."
                   : "Pin the successor anchor to IPFS and update ipfs_cid / ipfs_exp / ipfs_epoch in _elysiumx2-pqc." + dom + ".",
@@ -2499,8 +2559,9 @@ export async function startWizardDaemon(options: WizardOptions = {}): Promise<Ru
               stagedAnchorMeta = JSON.parse(fs.readFileSync(stagedAnchorMetaPath, "utf8")) as { cid?: string; epoch?: number; expires_at?: string };
             }
 
-            // Gate B: DNS quorum verification if dnsLookupFn is configured or verifyDns is requested (unless skipDnsCheck === true)
-            const shouldCheckDns = body.skipDnsCheck !== true && (body.verifyDns === true || Boolean(options.dnsLookupFn));
+            // Gate B: DNS verification runs BY DEFAULT (system resolver, or the configured dnsLookupFn);
+            // it is skipped only when the caller explicitly passes skipDnsCheck: true.
+            const shouldCheckDns = body.skipDnsCheck !== true;
             if (shouldCheckDns) {
               const hostName = `_elysiumx2-pqc.${stagedDel.domain}`;
               let txtRecords: string[] = [];

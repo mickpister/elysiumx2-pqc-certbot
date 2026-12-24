@@ -550,7 +550,7 @@ describe("Track 4: Systemd user provisioning, ReadWritePaths & SupplementaryGrou
     expect(res.chownedPaths).toEqual([stateDir, logDir]);
     expect(cmds).toContain("groupadd --system elysiumx2-pqc");
     expect(cmds.some((c) => c.startsWith("useradd --system"))).toBe(true);
-    expect(cmds).toContain(`chown elysiumx2-pqc:elysiumx2-pqc ${stateDir}`);
+    expect(cmds).toContain(`chown --no-dereference elysiumx2-pqc:elysiumx2-pqc ${stateDir}`);
     expect(cmds).not.toContain(`chown -R elysiumx2-pqc:elysiumx2-pqc ${stateDir}`);
     expect(cmds).toContain(`chown -R elysiumx2-pqc:elysiumx2-pqc ${logDir}`);
   });
