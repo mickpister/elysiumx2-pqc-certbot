@@ -75,8 +75,10 @@ export const WRAPPER_RUNTIME_FILES = [
   "child-delegation.json",
   "ipfs-anchor.json",
   "ipfs-lock-state.json",
-  "parent-hybrid-pub.json",
-  "parent-hybrid-state.json",
+  "hybrid-parent-pub.json",
+  "staged-child-delegation.json",
+  "staged-ipfs-anchor.json",
+  "staged-ipfs-anchor-meta.json",
   "taproot-merge.json",
   "dns-anchor.txt",
 ] as const;
@@ -109,6 +111,98 @@ export function renderTmpfilesConf(options: {
   ].join("\n");
 }
 
+export interface RestoreWrapperRuntimeOwnershipResult {
+  attempted: boolean;
+  serviceUser: string;
+  serviceGroup: string;
+  restoredPaths: string[];
+  skippedRootOnly: string[];
+  warnings: string[];
+}
+
+/**
+ * Shared ownership lifecycle helper. After ANY root-performed write/rename of wrapper runtime files
+ * (first-run activation, Modify Mode writes, Gate B promotion, journal recovery, renewal), restore
+ * service-user ownership on the stateDir top-level and the explicit wrapper runtime files so the
+ * unprivileged `serve` process is never locked out with EACCES on root-written 0600 files.
+ *
+ * NEVER recursive: certs/, account/, tls/, renewal.json and privkey.pem stay root:root.
+ * promotion-journal.json is intentionally NOT handed to the service user (root-only crash journal).
+ * No-op (attempted=false) when not running as root or when the service user does not exist.
+ */
+export function restoreWrapperRuntimeOwnership(
+  stateDir: string,
+  options: {
+    serviceUser?: string;
+    serviceGroup?: string;
+    log?: (msg: string) => void;
+  } = {},
+): RestoreWrapperRuntimeOwnershipResult {
+  const serviceUser = options.serviceUser ?? DEFAULT_SERVICE_USER;
+  const serviceGroup = options.serviceGroup ?? serviceUser;
+  const log = options.log ?? ((m: string) => console.warn(m));
+  const result: RestoreWrapperRuntimeOwnershipResult = {
+    attempted: false,
+    serviceUser,
+    serviceGroup,
+    restoredPaths: [],
+    skippedRootOnly: [],
+    warnings: [],
+  };
+  if (typeof process.getuid !== "function" || process.getuid() !== 0) return result;
+  let uid: number;
+  let gid: number;
+  try {
+    uid = Number(execFileSync("id", ["-u", serviceUser], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim());
+    const gname = execFileSync("getent", ["group", serviceGroup], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).split(":")[2];
+    gid = Number(gname);
+    if (!Number.isInteger(uid) || !Number.isInteger(gid)) throw new Error("could not resolve uid/gid");
+  } catch {
+    // Service user not provisioned (e.g. manual root run) -> nothing to restore.
+    return result;
+  }
+  result.attempted = true;
+  const resolvedState = path.resolve(stateDir);
+  if (!fs.existsSync(resolvedState)) return result;
+
+  const restore = (p: string) => {
+    try {
+      const st = fs.lstatSync(p);
+      if (st.isSymbolicLink()) {
+        result.warnings.push("skip symlink " + p);
+        return;
+      }
+      if (st.uid !== uid || st.gid !== gid) {
+        fs.chownSync(p, uid, gid);
+        result.restoredPaths.push(p);
+      }
+    } catch (err) {
+      const msg = "restore ownership " + p + " failed: " + (err instanceof Error ? err.message : String(err));
+      result.warnings.push(msg);
+      log("[ElysiumX2 ownership] " + msg);
+    }
+  };
+
+  restore(resolvedState);
+  let entries: string[] = [];
+  try {
+    entries = fs.readdirSync(resolvedState);
+  } catch (err) {
+    result.warnings.push("readdir " + resolvedState + " failed: " + (err instanceof Error ? err.message : String(err)));
+  }
+  const runtime = new Set<string>(WRAPPER_RUNTIME_FILES);
+  for (const name of entries) {
+    const p = path.join(resolvedState, name);
+    if ((ROOT_ONLY_STATE_SUBDIRS as readonly string[]).includes(name) || name === "renewal.json" || name === "privkey.pem" || name === "promotion-journal.json") {
+      result.skippedRootOnly.push(p);
+      continue;
+    }
+    // Runtime files + leftover .promoting-* temp files + leaf-cert.pem.tmp.* renewal temps.
+    if (runtime.has(name) || name.startsWith(".promoting-") || name.startsWith("leaf-cert.pem.tmp.")) restore(p);
+  }
+  return result;
+}
+
 export interface ProvisionServiceUserResult {
   serviceUser: string;
   serviceGroup: string;
@@ -133,11 +227,12 @@ export function provisionServiceUser(options: {
   serviceUser?: string;
   serviceGroup?: string;
   webServerGroup?: string | null;
+  rootDir?: string;
   execFn?: (cmd: string, args: string[]) => void;
 }): ProvisionServiceUserResult {
   const serviceUser = options.serviceUser ?? DEFAULT_SERVICE_USER;
   const serviceGroup = options.serviceGroup ?? serviceUser;
-  const webServerGroup = options.webServerGroup !== undefined ? options.webServerGroup : detectWebServerGroup();
+  const webServerGroup = options.webServerGroup !== undefined ? options.webServerGroup : detectWebServerGroup(options.rootDir ?? "/");
   const logDir = options.logDir ?? PORT_SHIELD_LOG_DIR;
   const exec =
     options.execFn ??
@@ -435,8 +530,8 @@ export function renderApacheSnippet(
     "",
     "<IfModule mod_headers.c>",
     '    Header always set X-ElysiumX2-PQC "' + PQC_HEADER_VALUE + '"',
-    '    RequestHeader set X-Real-IP "%{REMOTE_ADDR}s"',
-    '    RequestHeader set X-Forwarded-For "%{REMOTE_ADDR}s"',
+    '    RequestHeader set X-Real-IP "expr=%{REMOTE_ADDR}"',
+    '    RequestHeader set X-Forwarded-For "expr=%{REMOTE_ADDR}"',
     "</IfModule>",
     "",
     "<IfModule mod_proxy.c>",
@@ -550,6 +645,10 @@ export function generateWrapArtifacts(options: WrapGenerationOptions): Generated
   const listenHost = options.listenHost ?? "127.0.0.1";
   const listenPort = options.listenPort ?? DEFAULT_FALLBACK_TCP_PORT;
 
+  // Explicit null means "do not chgrp the socket"; only auto-detect when undefined.
+  const socketGroupForConfig: string | null =
+    options.webServerGroup !== undefined ? options.webServerGroup : detectWebServerGroup(options.rootDir ?? "/");
+
   // Strictly zero-parent-key runtime config: NEVER writes keyPath
   const config: WrapperConfig = {
     certPath: path.resolve(leafCertPath),
@@ -559,8 +658,8 @@ export function generateWrapArtifacts(options: WrapGenerationOptions): Generated
     listenHost,
     listenPort,
     ...(options.socketPath ? { socketPath: options.socketPath } : {}),
-    ...(options.socketPath && (options.webServerGroup ?? detectWebServerGroup())
-      ? { socketGroup: (options.webServerGroup ?? detectWebServerGroup()) as string }
+    ...(options.socketPath && socketGroupForConfig
+      ? { socketGroup: socketGroupForConfig }
       : {}),
     ...(normFirewall ? { endpointFirewall: normFirewall } : {}),
     stateDir: path.resolve(options.stateDir),

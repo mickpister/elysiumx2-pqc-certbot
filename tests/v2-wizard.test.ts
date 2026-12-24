@@ -261,7 +261,7 @@ describe("v2.0.0 Ephemeral HTTPS Setup & Modify Wizard Daemon", () => {
       const tempKey = timeoutWizard.ephemeralKeyPath;
       await new Promise((r) => setTimeout(r, 1250));
       expect(timeoutWizard.isClosed()).toBe(true);
-      expect(timeoutWizard.getShutdownReason()).toContain("150-second Modify Mode");
+      expect(timeoutWizard.getShutdownReason()).toContain("1-second Modify Mode");
       expect(fs.existsSync(tempCert)).toBe(false);
       expect(fs.existsSync(tempKey)).toBe(false);
     } finally {

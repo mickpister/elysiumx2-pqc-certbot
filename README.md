@@ -175,7 +175,7 @@ npx elysiumx2-pqc-certbot wizard
    - Upon confirmation, or when the **450-second timer hits `0`**, the daemon multi-pass shreds the `.py` file, zeroes Tier-1 parent root keys in RAM, shreds the temporary port `9598` TLS certificate, and shuts down.
 
 ### Modify Mode (Auto-Detected Existing Child Cert — Distinct Port `9599–9699`)
-Re-running `elysiumx2-pqc-certbot wizard` on a server with an active Tier-2 child certificate automatically launches **Modify Mode** on a **fresh, distinct random ephemeral port in `9599–9699`** (never reusing `9598`) with a strict **2.5-minute (150-second) upload/authentication timeout**:
+Re-running `elysiumx2-pqc-certbot wizard` on a server with an active Tier-2 child certificate automatically launches **Modify Mode** on a **fresh, distinct random ephemeral port in `9599–9699`** (never reusing `9598`) with a strict **10-minute (600-second) upload/authentication timeout**:
 - **Method A — Air-Gapped Copy-Paste (Recommended):** Generate an unsigned change request, sign it offline from your USB drive with `python3 elysiumx2-parent-<domain>-<id>.py sign` (pure Python 3 stdlib, zero pip dependencies), and paste the signed response back. Your parent `.py` file never touches the server again.
 - **Method B — Temporary Upload → Modify Actions Panel:** Upload your `.py` file (or search `/tmp/elysiumx2-parent-upload/` and authenticate with a found file). The uploaded `.py` is multi-pass shredded from disk immediately after authentication; the parent key is held only in RAM for this ephemeral session. The wizard then opens the interactive **Modify Actions Panel** (never leaving you hanging after authentication):
   - **Add / Edit IPv4 Addresses**
@@ -185,7 +185,7 @@ Re-running `elysiumx2-pqc-certbot wizard` on a server with an active Tier-2 chil
   - **Rotate Tier-2 Child Certificate**
 
   Each action re-signs the updated Endpoint-Bound Tier-2 Child Certificate with your parent `.py` root key, writes the new delegation (the live Unix-socket responder picks it up automatically on its next request), writes the updated DNS TXT anchor(s) to `dns-anchor.txt`, and lets you apply further actions. **Finish & Zeroize Parent Key** zeroes the parent key in RAM, wipes the temporary daemon TLS certificate and shuts the modify daemon down.
-- If no valid parent authentication completes within **150 seconds**, the daemon immediately scrubs its temporary TLS cert, wipes any partial upload, and terminates.
+- If no valid parent authentication completes within **600 seconds**, the daemon immediately scrubs its temporary TLS cert, wipes any partial upload, and terminates.
 
 ---
 

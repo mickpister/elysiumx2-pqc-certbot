@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import https from "node:https";
 import path from "node:path";
 import tls from "node:tls";
@@ -46,6 +47,7 @@ import {
   verifyServerHandshakeFields,
   verifyServerWrapBinding,
   zeroizeHybridSecrets,
+  zeroizeServerKeyring,
   type AeadSuite,
   type BrowserKeyring,
   type HybridSecrets,
@@ -562,12 +564,22 @@ export async function startWrapperServer(config: WrapperConfig): Promise<Running
     return trustedProxySet.has(remote.trim().toLowerCase());
   };
 
+  // Only accept syntactically valid IP literals from proxy headers; ignore "(null)",
+  // unexpanded expressions, hostnames, and other garbage.
+  const validForwardedIp = (v: string | null | undefined): string | null => {
+    if (!v) return null;
+    let t = v.trim();
+    if (t.startsWith("[") && t.includes("]")) t = t.slice(1, t.indexOf("]"));
+    return net.isIP(t) ? t : null;
+  };
+
   const shieldClientIp = (req: http.IncomingMessage): string => {
     if (isTrustedProxy(req)) {
-      const real = headerStr(req.headers["x-real-ip"]);
-      if (real && real.trim()) return real.trim();
+      const real = validForwardedIp(headerStr(req.headers["x-real-ip"]));
+      if (real) return real;
       const xff = headerStr(req.headers["x-forwarded-for"]);
-      if (xff && xff.split(",")[0].trim()) return xff.split(",")[0].trim();
+      const first = xff ? validForwardedIp(xff.split(",")[0]) : null;
+      if (first) return first;
     }
     return req.socket.remoteAddress ?? "unknown";
   };
@@ -1423,10 +1435,16 @@ export async function startWrapperServer(config: WrapperConfig): Promise<Running
             const gid = resolveGroupGid(desiredGroup);
             if (gid !== null) {
               fs.chownSync(socketPath, -1, gid);
+            } else {
+              console.warn("[ElysiumX2 wrapper] socket group " + String(desiredGroup) + " could not be resolved; Unix socket " + socketPath + " left with its current group");
             }
           }
-        } catch {
-          // non-fatal if running unprivileged without membership in socketGroup
+        } catch (err) {
+          // non-fatal if running unprivileged without membership in socketGroup, but never silent
+          console.warn(
+            "[ElysiumX2 wrapper] chgrp of Unix socket " + socketPath + " to group " + String(config.socketGroup ?? process.env.ELYSIUMX2_SOCKET_GROUP) +
+              " failed (web server may be unable to connect): " + (err instanceof Error ? err.message : String(err)),
+          );
         }
         try {
           fs.chmodSync(socketPath, config.socketMode ?? 0o660);
@@ -1476,6 +1494,7 @@ export async function startWrapperServer(config: WrapperConfig): Promise<Running
       };
     },
     close: async () => {
+      zeroizeServerKeyring(keyring);
       for (const s of sessions.values()) {
         if (!s.secretsZeroized) {
           zeroizeLiveSession(s, "server shutdown");
@@ -2145,6 +2164,9 @@ export class PqcTunnelClient {
   close(): void {
     zeroizeHybridSecrets(this.secrets);
     this.secrets = null;
+    // Wipe the browser signing secrets plus retained session identifiers.
     zeroize(this.keyring.mlDsaSecret, this.keyring.slhDsaSecret);
+    this.sid = null;
+    this.pkTls = null;
   }
 }

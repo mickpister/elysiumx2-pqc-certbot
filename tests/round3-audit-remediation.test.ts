@@ -329,7 +329,16 @@ describe("Round 3 Independent Audit Remediation", () => {
       const act = await wizardReq(wiz1.port, "/api/phases/activate", { method: "POST", token: wiz1.token, body: {} });
       expect(act.status).toBe(200);
       expect(act.data.provisionCommand).toContain("provision-user");
-      parentContent = act.data.bundleContent;
+      parentContent = await new Promise<string>((resolve, reject) => {
+        const req = https.request({ hostname: "127.0.0.1", port: wiz1.port, path: "/api/download-parent", method: "GET", rejectUnauthorized: false, headers: { "x-elysiumx2-token": wiz1.token } }, (r) => {
+          const chunks: Buffer[] = [];
+          r.on("data", (c: Buffer) => chunks.push(c));
+          r.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+        });
+        req.on("error", reject);
+        req.end();
+      });
+      expect(act.data.bundleContent).toBeUndefined();
       parentFilename = act.data.downloadedFilename;
     } finally {
       await wiz1.scrubAndClose("test");
@@ -446,8 +455,8 @@ describe("Round 3 Independent Audit Remediation", () => {
 
     // T9: Crash-recovery promotion journal completes interrupted renames on startup
     const jDir = tmpDir("r3-t9-journal-");
-    const srcA = path.join(jDir, ".promoting-a.json");
-    const dstA = path.join(jDir, "a.json");
+    const srcA = path.join(jDir, ".promoting-wrapper.json");
+    const dstA = path.join(jDir, "wrapper.json");
     fs.writeFileSync(srcA, '{"ok":true}', "utf8");
     fs.writeFileSync(
       path.join(jDir, PROMOTION_JOURNAL_FILENAME),
@@ -461,8 +470,8 @@ describe("Round 3 Independent Audit Remediation", () => {
   it("N10, N11 & N14: handshake signs newer fields, Apache/Caddy overwrite visitor IP headers, and malformed inner body returns 400", async () => {
     // N11: Apache & Caddy overwrite X-Real-IP and X-Forwarded-For
     const apache = renderApacheSnippet("127.0.0.1", 9599);
-    expect(apache).toContain('RequestHeader set X-Real-IP "%{REMOTE_ADDR}s"');
-    expect(apache).toContain('RequestHeader set X-Forwarded-For "%{REMOTE_ADDR}s"');
+    expect(apache).toContain('RequestHeader set X-Real-IP "expr=%{REMOTE_ADDR}"');
+    expect(apache).toContain('RequestHeader set X-Forwarded-For "expr=%{REMOTE_ADDR}"');
     const caddy = renderCaddySnippet("127.0.0.1", 9599);
     expect(caddy).toContain("header_up X-Real-IP {remote_host}");
     expect(caddy).toContain("header_up X-Forwarded-For {remote_host}");

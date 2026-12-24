@@ -565,7 +565,7 @@ A fresh random ephemeral port between 9599 and 9699, never 9598.
 
 ### Q135. How long do I have to authenticate in Modify Mode?
 
-150 seconds (2.5 minutes). If authentication does not complete, the daemon scrubs and shuts down.
+600 seconds (10 minutes). If authentication does not complete, the daemon scrubs and shuts down.
 
 ### Q136. What is air-gapped signing?
 

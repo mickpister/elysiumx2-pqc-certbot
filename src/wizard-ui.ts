@@ -592,7 +592,7 @@ export function renderWizardHtml(options: {
       </div>
     </section>
 
-  <!-- MODIFY MODE APP (Auto-Detected Existing Install, Distinct Ephemeral Port, Strict 150s Upload Timeout) -->
+  <!-- MODIFY MODE APP (Auto-Detected Existing Install, Distinct Ephemeral Port, Strict 600s Upload Timeout) -->
   <div id="modifyApp" class="${options.mode === "modify" ? "" : "hidden"}">
     <section class="card">
       <h2>Modify Existing Endpoint-Bound Tier-2 Child Certificate</h2>
@@ -645,6 +645,7 @@ export function renderWizardHtml(options: {
       <!-- T2: Resume Pending Staged Cutover Banner (shown when staged files already exist on disk) -->
       <div id="resumeCutoverBox" class="card hidden" style="margin-top:14px; border:1px solid #4ade80; background:var(--card-2);">
         <h3>Resume Pending Staged Cutover (No Parent Key Needed)</h3>
+        <div class="sub" style="margin-bottom:8px;">A parent-signed staged cutover is pending on disk. The Modify authentication timer is paused for this keyless resume. If Gate A is not yet complete, you may paste the offline-signed successor anchor into Gate A below without re-uploading the parent .py: it is verified against the staged delegation and the stored Tier-1 parent public keys. Any other modification still requires parent authentication.</div>
         <div id="resumeCutoverDetails" class="sub" style="margin-bottom:8px;"></div>
         <div id="resumeCutoverDns" class="code-box hidden" style="margin-bottom:8px; white-space:pre-wrap;"></div>
         <button class="btn green" type="button" onclick="promoteStagedCutover()">Gate B: Verify DNS &amp; Promote Staged Cutover Live</button>
@@ -1415,9 +1416,23 @@ async function enterFinalScrubScreen() {
   }, 1000);
 }
 
-function onAutoCopyToggle() {
+async function loadBundleContentForCopy() {
+  // The parent .py text is no longer embedded in /api/issue or /api/phases/activate JSON;
+  // fetch it on demand from the ephemeral /api/download-parent stream while it is still in RAM.
+  if (currentBundleContent) return currentBundleContent;
+  try {
+    const resp = await fetch("/api/download-parent", { credentials: "same-origin" });
+    if (resp.ok) currentBundleContent = await resp.text();
+  } catch (e) {
+    currentBundleContent = "";
+  }
+  return currentBundleContent;
+}
+
+async function onAutoCopyToggle() {
   const checked = document.getElementById("autoCopyToggle").checked;
   const box = document.getElementById("bundlePayloadBox");
+  if (checked) await loadBundleContentForCopy();
   box.value = currentBundleContent;
   box.classList.toggle("hidden", !checked);
   if (checked && navigator.clipboard && currentBundleContent) {
@@ -1455,7 +1470,7 @@ function populateParentBundleControls(d) {
   document.getElementById("bundleShaBadge").textContent = "Protected Filename: " + dlFilename + " | SHA-256: " + (d.bundleSha256 || "unknown");
   const expEl = document.getElementById("bundleExpiryBadge");
   if (expEl) expEl.textContent = "Delegation Expires: " + (d.expiresAt || "see delegation");
-  currentBundleContent = d.bundleContent || "";
+  currentBundleContent = "";
   const chk = document.getElementById("confirmShredCheck");
   if (chk) { chk.checked = false; chk.disabled = true; }
   const btn = document.getElementById("confirmShredBtn");
@@ -1882,7 +1897,14 @@ setInterval(() => {
         }
       }
       renderIpv6Gate(discoveryData.ipv6Status, "modify");
-      startModifyTimer();
+      const pend = discoveryData.pendingStagedCutover;
+      if (pend && pend.hasStagedDelegation) {
+        // Keyless resume of a pending staged cutover: server does not arm the Modify auth timeout.
+        document.getElementById("modifyCountdownLabel").textContent = "Pending staged cutover: keyless resume (authentication timer paused)";
+        document.getElementById("globalTimerBadge").textContent = "Keyless Resume";
+      } else {
+        startModifyTimer();
+      }
     }
   } catch (err) {
     console.error("Init error:", err);

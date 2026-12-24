@@ -693,30 +693,201 @@ export interface PromotionJournal {
   cleanup?: string[];
 }
 
+export type PromotionRecoveryStatus = "none" | "recovered" | "rejected" | "failed";
+
+export interface PromotionRecoveryResult {
+  status: PromotionRecoveryStatus;
+  recovered: boolean;
+  reason?: string;
+}
+
+/** Exact runtime filenames a promotion journal may reference (plus `.promoting-*` temp files). */
+export const PROMOTION_JOURNAL_ALLOWED_FILES = [
+  "wrapper.json",
+  "child-delegation.json",
+  "ipfs-anchor.json",
+  "ipfs-lock-state.json",
+  "hybrid-parent-pub.json",
+  "staged-child-delegation.json",
+  "staged-ipfs-anchor.json",
+  "staged-ipfs-anchor-meta.json",
+  PROMOTION_JOURNAL_FILENAME,
+] as const;
+
+export class PromotionJournalError extends Error {}
+
+function isAllowedJournalFilename(name: string): boolean {
+  if ((PROMOTION_JOURNAL_ALLOWED_FILES as readonly string[]).includes(name)) return true;
+  return /^\.promoting-[A-Za-z0-9._-]+$/.test(name) && !name.includes("..");
+}
+
+/**
+ * Confine a journal path to a direct child of stateDir: no `..`, no symlinks, no subdirectories,
+ * and basename must be on the explicit runtime allowlist. Returns the safe absolute path.
+ */
+export function confinePromotionJournalPath(stateDir: string, raw: unknown, label: string): string {
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new PromotionJournalError(label + " must be a non-empty string");
+  }
+  if (raw.includes("\0")) throw new PromotionJournalError(label + " contains a NUL byte");
+  const segments = raw.split(/[\\/]+/);
+  if (segments.includes("..")) throw new PromotionJournalError(label + " contains '..': " + raw);
+  const stateReal = fs.realpathSync(path.resolve(stateDir));
+  const abs = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(stateReal, raw);
+  const base = path.basename(abs);
+  if (!isAllowedJournalFilename(base)) {
+    throw new PromotionJournalError(label + " filename is not an allowed promotion runtime file: " + base);
+  }
+  // Parent directory must be stateDir itself (compare canonical paths).
+  const parent = path.dirname(abs);
+  let parentReal: string;
+  try {
+    parentReal = fs.realpathSync(parent);
+  } catch {
+    throw new PromotionJournalError(label + " parent directory does not exist: " + parent);
+  }
+  if (parentReal !== stateReal) {
+    throw new PromotionJournalError(label + " is outside stateDir: " + raw);
+  }
+  // Refuse a symlinked parent directory (e.g. a symlinked stateDir path component is fine only if canonical).
+  const parentLiteral = path.isAbsolute(raw) ? path.resolve(parent) : path.resolve(path.resolve(stateDir), path.dirname(raw));
+  try {
+    if (fs.lstatSync(parentLiteral).isSymbolicLink() && path.resolve(stateDir) !== stateReal && parentLiteral !== path.resolve(stateDir)) {
+      throw new PromotionJournalError(label + " parent is a symlink (refused): " + raw);
+    }
+  } catch (err) {
+    if (err instanceof PromotionJournalError) throw err;
+  }
+  const safe = path.join(stateReal, base);
+  let st: fs.Stats | null = null;
+  try {
+    st = fs.lstatSync(safe);
+  } catch {
+    st = null;
+  }
+  if (st?.isSymbolicLink()) throw new PromotionJournalError(label + " is a symlink (refused): " + raw);
+  if (st && !st.isFile()) throw new PromotionJournalError(label + " is not a regular file: " + raw);
+  // Also refuse if the literal path (pre-realpath parent) is itself a symlink.
+  if (path.resolve(parent) !== parentReal && fs.lstatSync(path.resolve(parent)).isSymbolicLink()) {
+    throw new PromotionJournalError(label + " parent is a symlink (refused): " + raw);
+  }
+  return safe;
+}
+
+function validatePromotionJournal(
+  stateDir: string,
+  journal: PromotionJournal,
+): { steps: Array<{ src: string; dst: string }>; cleanup: string[] } {
+  if (!journal || typeof journal !== "object" || !Array.isArray(journal.steps)) {
+    throw new PromotionJournalError("promotion journal is malformed (missing steps array)");
+  }
+  const steps = journal.steps.map((step, i) => {
+    if (!step || typeof step !== "object") throw new PromotionJournalError("journal step " + i + " is malformed");
+    return {
+      src: confinePromotionJournalPath(stateDir, step.src, "steps[" + i + "].src"),
+      dst: confinePromotionJournalPath(stateDir, step.dst, "steps[" + i + "].dst"),
+    };
+  });
+  const cleanupRaw = journal.cleanup ?? [];
+  if (!Array.isArray(cleanupRaw)) throw new PromotionJournalError("journal cleanup must be an array");
+  const cleanup = cleanupRaw.map((f, i) => confinePromotionJournalPath(stateDir, f, "cleanup[" + i + "]"));
+  return { steps, cleanup };
+}
+
 /**
  * T9: Crash-recovery on startup. If a previous promotion was interrupted mid-rename while
  * promotion-journal.json existed, finish every remaining (src -> dst) rename idempotently.
+ *
+ * SECURITY: promotion-journal.json lives in the service-user-owned stateDir, so every src/dst/cleanup
+ * path is treated as untrusted: it must resolve to a direct, non-symlink child of stateDir whose
+ * basename is on the explicit runtime allowlist. Invalid journals are NOT executed; they are moved
+ * aside to promotion-journal.rejected.json (root-only) and reported so callers can refuse to serve a
+ * half-promoted state.
  */
-export function recoverInterruptedPromotion(stateDir: string): boolean {
+export function recoverInterruptedPromotionDetailed(
+  stateDir: string,
+  options: { log?: (msg: string) => void } = {},
+): PromotionRecoveryResult {
+  const log = options.log ?? ((m: string) => console.error(m));
   const journalPath = path.join(stateDir, PROMOTION_JOURNAL_FILENAME);
-  if (!fs.existsSync(journalPath)) return false;
+  let journalSt: fs.Stats;
+  try {
+    journalSt = fs.lstatSync(journalPath);
+  } catch {
+    return { status: "none", recovered: false };
+  }
+  const reject = (reason: string): PromotionRecoveryResult => {
+    log("[ElysiumX2 promotion journal] REFUSED recovery in " + stateDir + ": " + reason);
+    try {
+      if (!journalSt.isSymbolicLink()) {
+        fs.renameSync(journalPath, path.join(stateDir, "promotion-journal.rejected.json"));
+        fs.chmodSync(path.join(stateDir, "promotion-journal.rejected.json"), 0o600);
+      } else {
+        fs.unlinkSync(journalPath);
+      }
+    } catch (err) {
+      log("[ElysiumX2 promotion journal] could not quarantine journal: " + (err instanceof Error ? err.message : String(err)));
+    }
+    return { status: "rejected", recovered: false, reason };
+  };
+  if (journalSt.isSymbolicLink() || !journalSt.isFile()) return reject("promotion-journal.json is a symlink or not a regular file");
+  let validated: { steps: Array<{ src: string; dst: string }>; cleanup: string[] };
   try {
     const journal = JSON.parse(fs.readFileSync(journalPath, "utf8")) as PromotionJournal;
-    for (const step of journal.steps ?? []) {
+    validated = validatePromotionJournal(stateDir, journal);
+  } catch (err) {
+    return reject(err instanceof Error ? err.message : String(err));
+  }
+  try {
+    for (const step of validated.steps) {
       if (fs.existsSync(step.src)) {
         fs.renameSync(step.src, step.dst);
       }
     }
-    for (const f of journal.cleanup ?? []) {
+    for (const f of validated.cleanup) {
       if (fs.existsSync(f)) {
-        try { fs.unlinkSync(f); } catch { /* ignore */ }
+        try {
+          fs.unlinkSync(f);
+        } catch (err) {
+          log("[ElysiumX2 promotion journal] cleanup unlink failed for " + f + ": " + (err instanceof Error ? err.message : String(err)));
+        }
       }
     }
     fs.unlinkSync(journalPath);
-    return true;
-  } catch {
-    return false;
+    return { status: "recovered", recovered: true };
+  } catch (err) {
+    const reason = "promotion recovery I/O failure: " + (err instanceof Error ? err.message : String(err));
+    log("[ElysiumX2 promotion journal] " + reason + " (journal kept for retry)");
+    return { status: "failed", recovered: false, reason };
   }
+}
+
+/** Back-compat boolean wrapper: true only when an interrupted promotion was recovered. */
+export function recoverInterruptedPromotion(stateDir: string): boolean {
+  return recoverInterruptedPromotionDetailed(stateDir).recovered;
+}
+
+/**
+ * Startup guard for `serve` / wizard: recover an interrupted promotion, and throw if the state is
+ * half-promoted or the journal was rejected, so the wrapper never serves a half-promoted state.
+ */
+export function recoverPromotionOrRefuse(stateDir: string, context: string): PromotionRecoveryResult {
+  const res = recoverInterruptedPromotionDetailed(stateDir);
+  if (res.status === "rejected" || res.status === "failed" || fs.existsSync(path.join(stateDir, PROMOTION_JOURNAL_FILENAME))) {
+    throw new Error(
+      "FAIL_CLOSED: " + context + " refused to start with an incomplete/rejected staged promotion in " + stateDir +
+        (res.reason ? ": " + res.reason : "") +
+        ". Inspect promotion-journal.rejected.json / promotion-journal.json as root, restore a consistent state, then restart.",
+    );
+  }
+  const rejectedPath = path.join(stateDir, "promotion-journal.rejected.json");
+  if (res.status === "none" && fs.existsSync(rejectedPath)) {
+    throw new Error(
+      "FAIL_CLOSED: " + context + " refused to start: a rejected promotion journal is present at " + rejectedPath +
+        ". Inspect it as root, restore a consistent state, remove it, then restart.",
+    );
+  }
+  return res;
 }
 
 /**
@@ -803,14 +974,4 @@ export function promoteStagedCutoverWithJournal(options: {
   recoverInterruptedPromotion(stateDir);
 
   return { delegation: stagedDel, promotedAnchor };
-}
-
-export function promoteStagedAnchor(stateDir: string): StoredLockState | null {
-  const stagedAnchor = path.join(stateDir, "staged-ipfs-anchor.json");
-  const stagedMeta = path.join(stateDir, "staged-ipfs-anchor-meta.json");
-  if (!fs.existsSync(stagedAnchor) || !fs.existsSync(stagedMeta)) return null;
-  const meta = JSON.parse(fs.readFileSync(stagedMeta, "utf8")) as StoredLockState;
-  fs.renameSync(stagedAnchor, path.join(stateDir, ANCHOR_STATE_FILENAME));
-  fs.renameSync(stagedMeta, path.join(stateDir, PARENT_HYBRID_STATE_FILENAME));
-  return meta;
 }

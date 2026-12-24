@@ -10,6 +10,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import { extractLeafCertPem } from "./bytes.js";
+import { restoreWrapperRuntimeOwnership } from "./systemd.js";
 import http from "node:http";
 import path from "node:path";
 import {
@@ -797,8 +798,8 @@ export function tryReloadWebServer(options?: {
   let wrapper: string | null = null;
   if (options?.reloadWrapper !== false) {
     const wrapperCandidates: Array<[string, string[]]> = [
-      ["systemctl", ["reload-or-restart", "elysiumx2-pqc.service"]],
       ["systemctl", ["reload-or-restart", "elysiumx2-pqc-wrapper.service"]],
+      ["systemctl", ["reload-or-restart", "elysiumx2-pqc.service"]],
     ];
     for (const [cmd, args] of wrapperCandidates) {
       try {
@@ -1074,6 +1075,8 @@ export async function renewNativeCertificatesIfDue(options: {
         const leafTmp = leafDest + ".tmp." + process.pid;
         fs.writeFileSync(leafTmp, leafPem + "\n", { mode: 0o644 });
         fs.renameSync(leafTmp, leafDest);
+        // Renewal runs as root: hand the renewed leaf (and any other root-written runtime file) back to the service user.
+        restoreWrapperRuntimeOwnership(targetStateDir);
       }
       let webServerReloaded: string | null = null;
       let wrapperReloaded: string | null = null;

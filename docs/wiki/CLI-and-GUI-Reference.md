@@ -189,7 +189,7 @@ Explains what happens when a server has **no existing TLS certificate**, and how
 ## 5. Modify Mode
 
 - Starts automatically when an existing child certificate is found, on a random port `9599–9699`.
-- 150-second authentication window.
+- 600-second authentication window.
 - **Method A (air-gapped):** unsigned change request → offline `python3 elysiumx2-parent-<domain>-<id>.py sign` → paste signed response.
 - **Method B (temporary upload):** upload the `.py`; it is shredded right after authentication.
 - **Modify Actions Panel:** Add / Edit IPv4 Addresses; Add / Edit Subdomains / URLs; Add / Edit IPv6 Authorization (only if IPv6 detected); Add / Edit Authorized Ports (incl. RPC); Rotate Tier-2 Child Certificate.

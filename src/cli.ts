@@ -9,7 +9,8 @@ import {
   parsePortList,
 } from "./discover.js";
 import { normalizeEndpointFirewallPolicy, type EndpointFirewallPolicy } from "./delegation.js";
-import { generateWrapArtifacts, provisionServiceUser } from "./systemd.js";
+import { generateWrapArtifacts, provisionServiceUser, restoreWrapperRuntimeOwnership } from "./systemd.js";
+import { recoverPromotionOrRefuse } from "./wizard/phases.js";
 import { startWizardDaemon } from "./wizard.js";
 import { startWrapperServer, verifyWrapperEndpoint, type WrapperConfig } from "./wrapper.js";
 import type { AeadSuite, KemSuite } from "./crypto.js";
@@ -104,7 +105,7 @@ async function main(): Promise<void> {
     console.log("=======================================================================");
     console.log("  ElysiumX2 Post-Quantum Certbot v2.0 — Ephemeral HTTPS Wizard Daemon");
     console.log("=======================================================================");
-    console.log("  Mode:       " + (running.mode === "modify" ? "MODIFY EXISTING CERT (distinct ephemeral port, 150s auth timeout)" : "FIRST-RUN SETUP (2h DNS gate + 450s auto-scrub)"));
+    console.log("  Mode:       " + (running.mode === "modify" ? "MODIFY EXISTING CERT (distinct ephemeral port, 600s auth timeout)" : "FIRST-RUN SETUP (2h DNS gate + 450s auto-scrub)"));
     console.log("  Wizard URL: " + running.url);
     console.log("  SSH Tunnel: " + running.sshTunnelCommand);
     console.log("  TLS Cert:   Throwaway single-session self-signed (shredded on exit)");
@@ -252,6 +253,14 @@ async function main(): Promise<void> {
       throw new Error("serve requires --config <path>");
     }
     const config = JSON.parse(fs.readFileSync(path.resolve(configPath), "utf8")) as WrapperConfig;
+    // Crash recovery: finish (or refuse to serve) an interrupted Gate B promotion before loading state.
+    if (config.stateDir && fs.existsSync(config.stateDir)) {
+      const rec = recoverPromotionOrRefuse(config.stateDir, "serve");
+      if (rec.recovered) {
+        restoreWrapperRuntimeOwnership(config.stateDir);
+        console.log("Recovered an interrupted staged promotion in " + config.stateDir);
+      }
+    }
     const running = await startWrapperServer(config);
     console.log("ElysiumX2 PQC wrapper listening on " + running.url + " -> " + config.upstreamUrl);
     console.log("Bound pk_TLS SHA3-256: " + running.pkTlsSha3Hex);

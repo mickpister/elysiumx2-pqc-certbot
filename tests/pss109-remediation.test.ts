@@ -640,7 +640,7 @@ describe("Track 6: Synchronized renewal window, web server + wrapper reload & se
       },
     });
     expect(rel.webServer).toBe("systemctl reload nginx");
-    expect(rel.wrapper).toBe("systemctl reload-or-restart elysiumx2-pqc.service");
+    expect(rel.wrapper).toBe("systemctl reload-or-restart elysiumx2-pqc-wrapper.service");
 
     const logPath = path.join(dir, "renewal-alerts.log");
     const notifyCmds: string[] = [];
