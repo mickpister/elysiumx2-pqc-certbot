@@ -792,3 +792,47 @@ describe("DNIS High-Level ZK-TLS Issuance, Renewal & Padlock Verification (CONTR
     }
   });
 });
+
+it("issueFromLiveContainer loads signingKeys from site-identity.json when ceremony-keypair.json is absent", async () => {
+  const http = await import("node:http");
+  const os = await import("node:os");
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cb-siteid-"));
+  const kp = generateDnisHybridKeyPair();
+  const canonical = "siteidnode.KUz9JL2g3AFo1F";
+  fs.writeFileSync(path.join(dir, "site-identity.json"), JSON.stringify({ distributedId: canonical, signingKeys: kp }, null, 2));
+  const roleDigest = "a".repeat(64);
+  const srv = http.createServer((req, res) => {
+    if (req.url === "/health") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        ok: true,
+        canonicalAddress: canonical,
+        containerRole: "linux-kernel",
+        containerMode: "web-server",
+        visibility: "public",
+        roleVerified: true,
+        roleRecordDigestHex: roleDigest,
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const port = (srv.address() as { port: number }).port;
+  try {
+    const bundle = await issueFromLiveContainer({
+      containerUrl: `http://127.0.0.1:${port}`,
+      address: `elysium://${canonical}.elysium`,
+      stateDir: dir,
+    });
+    expect(bundle.canonicalAddress).toBe(canonical);
+    expect(bundle.certificate.roleRecordDigestHex).toBe(roleDigest);
+    expect(bundle.certificate.containerRole).toBe("linux-kernel");
+  } finally {
+    srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

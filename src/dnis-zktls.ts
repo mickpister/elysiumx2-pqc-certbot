@@ -2102,12 +2102,15 @@ export async function issueFromLiveContainer(
       path.join(params.stateDir, "ceremony-keypair.json"),
       path.join(params.stateDir, "keys", "ceremony-keypair.json"),
       path.join(params.stateDir, "node-keypair.json"),
+      path.join(params.stateDir, "site-identity.json"),
+      path.join(params.stateDir, "keys", "site-identity.json"),
     ];
     if (!nodeKeyPair) {
       for (const p of kpCandidates) {
-        const loaded = tryReadJsonFile<DnisHybridKeyPair>(p);
-        if (loaded && isRealMlDsa65KeyPair(loaded)) {
-          nodeKeyPair = loaded;
+        const raw = tryReadJsonFile<DnisHybridKeyPair & { signingKeys?: DnisHybridKeyPair }>(p);
+        const candidate = raw && raw.signingKeys ? raw.signingKeys : raw;
+        if (candidate && isRealMlDsa65KeyPair(candidate)) {
+          nodeKeyPair = candidate;
           break;
         }
       }

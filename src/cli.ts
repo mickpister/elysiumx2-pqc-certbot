@@ -568,9 +568,10 @@ async function main(): Promise<void> {
     try {
       const keypairPath = typeof flags.keypair === "string" ? flags.keypair : undefined;
       const roleRecordPath = typeof flags["role-record"] === "string" ? flags["role-record"] : undefined;
-      const nodeKeyPair = keypairPath
-        ? (JSON.parse(fs.readFileSync(keypairPath, "utf8")) as DnisHybridKeyPair)
+      const rawKp = keypairPath
+        ? (JSON.parse(fs.readFileSync(keypairPath, "utf8")) as DnisHybridKeyPair & { signingKeys?: DnisHybridKeyPair })
         : undefined;
+      const nodeKeyPair = rawKp ? (rawKp.signingKeys ?? rawKp) : undefined;
       const roleRecord = roleRecordPath
         ? (JSON.parse(fs.readFileSync(roleRecordPath, "utf8")) as ContainerRoleRecord)
         : undefined;
@@ -601,9 +602,12 @@ async function main(): Promise<void> {
           for (const candidate of [
             path.join(stateDir, "ceremony-keypair.json"),
             path.join(stateDir, "keys", "ceremony-keypair.json"),
+            path.join(stateDir, "site-identity.json"),
+            path.join(stateDir, "keys", "site-identity.json"),
           ]) {
             if (fs.existsSync(candidate)) {
-              kp = JSON.parse(fs.readFileSync(candidate, "utf8")) as DnisHybridKeyPair;
+              const parsedKp = JSON.parse(fs.readFileSync(candidate, "utf8")) as DnisHybridKeyPair & { signingKeys?: DnisHybridKeyPair };
+              kp = parsedKp.signingKeys ?? parsedKp;
               break;
             }
           }
