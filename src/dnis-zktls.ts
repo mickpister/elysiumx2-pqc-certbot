@@ -1945,11 +1945,11 @@ export async function fetchLiveContainerHealth(
     headers: { accept: "application/json" },
     signal: AbortSignal.timeout(timeoutMs),
   });
-  if (!res.ok) {
-    throw new Error(`Container /health returned HTTP ${res.status}`);
+  if (res.status !== 200) {
+    throw new Error(`Container /health returned HTTP ${res.status} (expected 200)`);
   }
   const body = (await res.json()) as LiveContainerHealth;
-  if (!body || body.ok !== true) {
+  if (!body || typeof body !== "object" || Array.isArray(body) || body.ok !== true) {
     throw new Error("Container /health did not report ok:true (fail-closed)");
   }
   return body;
@@ -1957,13 +1957,16 @@ export async function fetchLiveContainerHealth(
 
 export interface LiveVerifyNodeResponse {
   ok: boolean;
-  canonicalAddress?: string;
+  canonicalAddress: string;
+  targetScope?: string;
+  failClosedScope?: string;
   containerRole?: ContainerRole | null;
   containerMode?: ContainerMode | null;
   visibility?: ContainerVisibility | null;
-  steps?: {
+  steps: {
     role?: {
       passed?: boolean;
+      status?: "pass" | "fail" | "blocked" | "unverified";
       evidence?: {
         roleRecordDigestHex?: string;
         containerRole?: ContainerRole;
@@ -1987,14 +1990,32 @@ export async function fetchLiveVerifyNode(
     headers: { accept: "application/json" },
     signal: AbortSignal.timeout(timeoutMs),
   });
-  if (!res.ok) {
-    throw new Error(`Container /api/verify-node returned HTTP ${res.status} for ${canonical}`);
+  if (res.status !== 200) {
+    throw new Error(`Container /api/verify-node returned HTTP ${res.status} for ${canonical} (expected 200)`);
   }
-  const body = (await res.json()) as LiveVerifyNodeResponse;
-  if (!body || body.ok !== true) {
+  const body = (await res.json()) as Partial<LiveVerifyNodeResponse>;
+  if (!body || typeof body !== "object" || Array.isArray(body) || body.ok !== true) {
     throw new Error("Container /api/verify-node did not report ok:true (fail-closed)");
   }
-  return body;
+  if (typeof body.canonicalAddress !== "string" || body.canonicalAddress !== canonical) {
+    throw new Error(
+      `Container /api/verify-node missing or mismatched canonicalAddress (expected '${canonical}', got '${String(body.canonicalAddress ?? "")}') (fail-closed)`
+    );
+  }
+  if (body.targetScope !== undefined && body.targetScope !== canonical) {
+    throw new Error(
+      `Container /api/verify-node mismatched targetScope (expected '${canonical}', got '${String(body.targetScope)}') (fail-closed)`
+    );
+  }
+  if (body.failClosedScope !== undefined && body.failClosedScope !== "target-only") {
+    throw new Error(
+      `Container /api/verify-node invalid failClosedScope '${String(body.failClosedScope)}' (fail-closed)`
+    );
+  }
+  if (!body.steps || typeof body.steps !== "object" || Array.isArray(body.steps)) {
+    throw new Error("Container /api/verify-node missing steps object (fail-closed)");
+  }
+  return body as LiveVerifyNodeResponse;
 }
 
 export async function fetchLiveContainerCert(
@@ -2010,10 +2031,14 @@ export async function fetchLiveContainerCert(
     headers: { accept: "application/json" },
     signal: AbortSignal.timeout(timeoutMs),
   });
-  if (!res.ok) {
-    throw new Error(`Container ZK-TLS cert endpoint returned HTTP ${res.status} for ${canonical}`);
+  if (res.status !== 200) {
+    throw new Error(`Container ZK-TLS cert endpoint returned HTTP ${res.status} for ${canonical} (expected 200)`);
   }
-  return (await res.json()) as DnisZkTlsCertificate;
+  const body = (await res.json()) as DnisZkTlsCertificate;
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new Error(`Container ZK-TLS cert endpoint returned malformed JSON for ${canonical} (fail-closed)`);
+  }
+  return body;
 }
 
 function tryReadJsonFile<T>(filePath: string): T | null {

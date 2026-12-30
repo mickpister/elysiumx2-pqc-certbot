@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   computeDualMatchBundle,
   domainHash,
+  fetchLiveVerifyNode,
   generateDnisHybridKeyPair,
   issueDnisZkTlsCert,
   issueFromLiveContainer,
@@ -572,6 +573,220 @@ describe("DNIS High-Level ZK-TLS Issuance, Renewal & Padlock Verification (CONTR
       await expect(
         issueFromLiveContainer({ containerUrl: "http://example.com:17777", stateDir })
       ).rejects.toThrow(/loopback/);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("enforces V8 strict remote /api/verify-node validation (exact HTTP 200, present matching canonicalAddress, steps.role.passed===true) with per-target isolation", async () => {
+    const tmp = mkTmpDir("elysium-certbot-v8-");
+    const cliPath = path.resolve(process.cwd(), "dist/cli.js");
+
+    const localAddr = "local-gw.123456789ABCDE";
+    const remoteA = makeNodeFixture("remote-a.KUz9JL2g3AFo1F");
+    const roleA = signContainerRoleRecord({
+      role: "linux-kernel",
+      mode: "web-server",
+      visibility: "public",
+      genesisAnchor: remoteA.genesisAnchor,
+      nodeAddress: remoteA.address,
+      ceremonyDigest: remoteA.ceremonyDigest,
+      issuerKeyPair: remoteA.nodeKeyPair,
+    });
+    const issuedA = issueDnisZkTlsCert({
+      address: remoteA.address,
+      icFingerprintHex: remoteA.icFingerprintHex,
+      nodeKeyPair: remoteA.nodeKeyPair,
+      roleRecord: roleA,
+    });
+
+    const remoteB = makeNodeFixture("remote-b.99999999999999");
+    const roleB = signContainerRoleRecord({
+      role: "linux-kernel",
+      mode: "private-desktop",
+      visibility: "private",
+      genesisAnchor: remoteB.genesisAnchor,
+      nodeAddress: remoteB.address,
+      ceremonyDigest: remoteB.ceremonyDigest,
+      issuerKeyPair: remoteB.nodeKeyPair,
+    });
+    const issuedB = issueDnisZkTlsCert({
+      address: remoteB.address,
+      icFingerprintHex: remoteB.icFingerprintHex,
+      nodeKeyPair: remoteB.nodeKeyPair,
+      roleRecord: roleB,
+    });
+
+    type VerifyNodeMode =
+      | "valid"
+      | "http-201"
+      | "missing-canonical"
+      | "mismatch-canonical"
+      | "case-mismatch-canonical"
+      | "missing-role-passed"
+      | "role-passed-false"
+      | "role-status-unverified"
+      | "missing-role-digest";
+
+    let modeForA: VerifyNodeMode = "valid";
+
+    const server = http.createServer((req, res) => {
+      const u = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (u.pathname === "/health") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            service: "dnis-container",
+            contractVersion: 2,
+            localAddress: localAddr,
+            canonicalAddress: localAddr,
+            roleVerified: true,
+          })
+        );
+        return;
+      }
+      if (u.pathname === `/dnis/${encodeURIComponent(remoteA.address)}/.well-known/elysium-zktls-cert.json`) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(issuedA.certificate));
+        return;
+      }
+      if (u.pathname === `/dnis/${encodeURIComponent(remoteB.address)}/.well-known/elysium-zktls-cert.json`) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(issuedB.certificate));
+        return;
+      }
+      if (u.pathname === "/api/verify-node") {
+        const qAddr = u.searchParams.get("address") ?? "";
+        if (qAddr === remoteB.address) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              canonicalAddress: remoteB.address,
+              targetScope: remoteB.address,
+              failClosedScope: "target-only",
+              containerRole: roleB.role,
+              containerMode: roleB.mode,
+              visibility: roleB.visibility,
+              steps: {
+                role: {
+                  passed: true,
+                  status: "pass",
+                  evidence: {
+                    roleRecordDigestHex: roleB.recordDigestHex,
+                    containerRole: roleB.role,
+                    containerMode: roleB.mode,
+                    visibility: roleB.visibility,
+                  },
+                },
+              },
+            })
+          );
+          return;
+        }
+        if (qAddr === remoteA.address) {
+          const status = modeForA === "http-201" ? 201 : 200;
+          const body: Record<string, unknown> = {
+            ok: true,
+            canonicalAddress:
+              modeForA === "missing-canonical"
+                ? undefined
+                : modeForA === "mismatch-canonical"
+                  ? remoteB.address
+                  : modeForA === "case-mismatch-canonical"
+                    ? "remote-a.kuz9jL2g3afo1f"
+                    : remoteA.address,
+            targetScope: remoteA.address,
+            failClosedScope: "target-only",
+            containerRole: roleA.role,
+            containerMode: roleA.mode,
+            visibility: roleA.visibility,
+            steps: {
+              role: {
+                ...(modeForA === "missing-role-passed"
+                  ? {}
+                  : { passed: modeForA === "role-passed-false" ? false : true }),
+                status: modeForA === "role-status-unverified" ? "unverified" : "pass",
+                evidence: {
+                  ...(modeForA === "missing-role-digest" ? {} : { roleRecordDigestHex: roleA.recordDigestHex }),
+                  containerRole: roleA.role,
+                  containerMode: roleA.mode,
+                  visibility: roleA.visibility,
+                },
+              },
+            },
+          };
+          res.writeHead(status, { "content-type": "application/json" });
+          res.end(JSON.stringify(body));
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const port = (server.address() as { port: number }).port;
+    const containerUrl = `http://127.0.0.1:${port}`;
+
+    async function runVerify(targetAddr: string): Promise<{ code: number; json: Record<string, unknown> }> {
+      try {
+        const { stdout } = await execFileAsync(
+          process.execPath,
+          [cliPath, "dnis-verify", "--container-url", containerUrl, "--address", targetAddr, "--json"],
+          { encoding: "utf8" }
+        );
+        return { code: 0, json: JSON.parse(stdout) };
+      } catch (err) {
+        const e = err as { code?: number; stdout?: string };
+        return { code: e.code ?? 1, json: JSON.parse(e.stdout ?? "{}") };
+      }
+    }
+
+    try {
+      // 1. Valid remote /api/verify-node -> GREEN (exit 0)
+      modeForA = "valid";
+      const okA = await runVerify(`elysium://${remoteA.address}.elysium`);
+      expect(okA.code).toBe(0);
+      expect(okA.json.lockState).toBe("green");
+      expect(okA.json.greenFavicon).toBe(true);
+
+      // 2. Direct API check: fetchLiveVerifyNode rejects HTTP 201, missing canonicalAddress, mismatched canonicalAddress
+      modeForA = "http-201";
+      await expect(fetchLiveVerifyNode(containerUrl, remoteA.address)).rejects.toThrow(/HTTP 201/);
+      modeForA = "missing-canonical";
+      await expect(fetchLiveVerifyNode(containerUrl, remoteA.address)).rejects.toThrow(/canonicalAddress/);
+      modeForA = "case-mismatch-canonical";
+      await expect(fetchLiveVerifyNode(containerUrl, remoteA.address)).rejects.toThrow(/canonicalAddress/);
+
+      // 3. CLI dnis-verify fails closed (RED, exit 1, target-only) on EVERY bad remote response
+      const badModes: VerifyNodeMode[] = [
+        "http-201",
+        "missing-canonical",
+        "mismatch-canonical",
+        "case-mismatch-canonical",
+        "missing-role-passed",
+        "role-passed-false",
+        "role-status-unverified",
+        "missing-role-digest",
+      ];
+      for (const m of badModes) {
+        modeForA = m;
+        const badRes = await runVerify(remoteA.address);
+        expect(badRes.code).toBe(1);
+        expect(badRes.json.lockState).toBe("red");
+        expect(badRes.json.greenFavicon).toBe(false);
+        expect(badRes.json.failClosedScope).toBe("target-only");
+      }
+
+      // 4. Per-target isolation: remoteB still verifies GREEN while remoteA is broken
+      modeForA = "role-passed-false";
+      const okB = await runVerify(`elysium:${remoteB.address}`);
+      expect(okB.code).toBe(0);
+      expect(okB.json.lockState).toBe("green");
+      expect(okB.json.greenFavicon).toBe(true);
+      expect(okB.json.containerMode).toBe("private-desktop");
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

@@ -774,25 +774,35 @@ async function main(): Promise<void> {
           if (health.roleVerified === false) {
             throw new Error("Live container reported roleVerified=false (fail-closed)");
           }
-          if (!expectedRole && health.containerRole) expectedRole = health.containerRole;
-          if (!expectedMode && health.containerMode) expectedMode = health.containerMode;
-          if (!expectedVisibility && health.visibility) expectedVisibility = health.visibility;
-          if (!expectedRoleDigest && health.roleRecordDigestHex) expectedRoleDigest = health.roleRecordDigestHex;
+          if (health.roleVerified === true) {
+            if (!expectedRole && health.containerRole) expectedRole = health.containerRole;
+            if (!expectedMode && health.containerMode) expectedMode = health.containerMode;
+            if (!expectedVisibility && health.visibility) expectedVisibility = health.visibility;
+            if (!expectedRoleDigest && health.roleRecordDigestHex) expectedRoleDigest = health.roleRecordDigestHex;
+          }
           if (!expectedIc && health.icFingerprintHex) expectedIc = health.icFingerprintHex;
         } else {
           // Remote target: query /api/verify-node for the TARGET's verified role digest instead of local /health
           const vn = await fetchLiveVerifyNode(containerUrl, targetCanonical, timeoutMs);
-          if (vn.canonicalAddress && vn.canonicalAddress !== targetCanonical) {
-            throw new Error("Daemon /api/verify-node returned mismatched canonicalAddress (fail-closed)");
+          if (typeof vn.canonicalAddress !== "string" || vn.canonicalAddress !== targetCanonical) {
+            throw new Error("Daemon /api/verify-node missing or mismatched canonicalAddress (fail-closed)");
           }
-          const roleEv = vn.steps?.role?.evidence;
-          if (vn.steps?.role?.passed === false) {
-            throw new Error("Target node failed role verification in /api/verify-node (fail-closed)");
+          const roleStep = vn.steps?.role;
+          if (
+            !roleStep ||
+            roleStep.passed !== true ||
+            (roleStep.status !== undefined && roleStep.status !== "pass")
+          ) {
+            throw new Error("Target node role step did not pass verification in /api/verify-node (fail-closed)");
           }
-          if (!expectedRole && (vn.containerRole ?? roleEv?.containerRole)) expectedRole = (vn.containerRole ?? roleEv?.containerRole) as ContainerRole;
-          if (!expectedMode && (vn.containerMode ?? roleEv?.containerMode)) expectedMode = (vn.containerMode ?? roleEv?.containerMode) as ContainerMode;
-          if (!expectedVisibility && (vn.visibility ?? roleEv?.visibility)) expectedVisibility = (vn.visibility ?? roleEv?.visibility) as ContainerVisibility;
-          if (!expectedRoleDigest && roleEv?.roleRecordDigestHex) expectedRoleDigest = roleEv.roleRecordDigestHex;
+          const roleEv = roleStep.evidence;
+          if (!roleEv || typeof roleEv.roleRecordDigestHex !== "string" || !/^[0-9a-f]{64}$/i.test(roleEv.roleRecordDigestHex)) {
+            throw new Error("Target node /api/verify-node role step missing valid 64-hex roleRecordDigestHex (fail-closed)");
+          }
+          if (!expectedRole && (vn.containerRole ?? roleEv.containerRole)) expectedRole = (vn.containerRole ?? roleEv.containerRole) as ContainerRole;
+          if (!expectedMode && (vn.containerMode ?? roleEv.containerMode)) expectedMode = (vn.containerMode ?? roleEv.containerMode) as ContainerMode;
+          if (!expectedVisibility && (vn.visibility ?? roleEv.visibility)) expectedVisibility = (vn.visibility ?? roleEv.visibility) as ContainerVisibility;
+          if (!expectedRoleDigest) expectedRoleDigest = roleEv.roleRecordDigestHex;
         }
       }
 
