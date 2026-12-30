@@ -18,3 +18,5 @@ export * from "./port-shield.js";
 export * from "./leaf-cert.js";
 export * from "./letsencrypt-native.js";
 export * from "./taproot-merge.js";
+export * from "./dnis-address.js";
+export * from "./dnis-zktls.js";

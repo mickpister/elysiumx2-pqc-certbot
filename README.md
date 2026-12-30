@@ -318,3 +318,37 @@ See [LICENSE](LICENSE).
 - **Complete Auto-Detecting Re-Run Wizard:** Re-running Certbot on an existing server reads `leaf-cert.pem`, `wrapper.json`, `child-delegation.json`, `renewal.json`, `taproot-merge.json`, `ipfs-lock-state.json`, Port Shield config, and any pending staged cutover — auto-populating every previous selection and prompting for the expected `*-downloaded.py` backup (or air-gapped JSON).
 - **Taproot `ML-KEM-1024` Coherence Lock:** Taproot single-key merge defaults to `ML-KEM-1024` (matching the policy default), refuses to silently overwrite an existing `server-keyring.json` on KEM suite mismatch, verifies `taproot-merge.json` hashes against `server-keyring.json` before activation, and warns when signed subdomains (such as `www.`) differ from the Taproot bound hostname.
 - **Lifetime-Synchronized Renewal, Automatic Reloads & Server Notifications:** `renew-public` checks daily and renews inside a lifetime-synchronized window (**14 days** before expiry for 90-day Let's Encrypt certs, **30 days** for 180-day, **45 days** for 365-day+), atomically refreshes `stateDir/leaf-cert.pem`, reloads the active web server (`nginx`, `apache2`, `httpd`, `caddy`, `haproxy`) plus `elysiumx2-pqc.service`, and emits structured renewal & offline-signing alerts to `/var/log/elysiumx2-pqc/renewal-alerts.log`, syslog/journald (`logger`), and local server mail (`sendmail`/`mail`).
+
+---
+
+## DNIS High-Level ZK-TLS Padlock Integration
+
+ElysiumX² PQC Certbot natively issues, renews, and verifies **DNIS High-Level ZK-TLS v2** certificates for distributed ElysiumX² nodes (`elysium://label.nodeId.elysium`, `dnis://label.nodeId`, `elysium-irc://label.nodeId.elysium`, `gopher://label.nodeId`, `elysium:label.nodeId`, and bare `label.nodeId`), completely independent of external CAs or ICANN domains.
+
+- **Canonical Address Normalization:** Normalizes every address variant to `<label>.<14-char-base58>` (preserving exact Base58 `nodeId` case and excluding `.elysium` from all signed transcripts).
+- **Identity & Signed Container Role Binding:** Signs the normative `ElysiumX2/HighLevelZkTLS/TBS/v2` transcript with both an ECDSA P-384 leaf key and the node's hybrid Ed25519 + FIPS 204 ML-DSA-65 identity key, committing to the 512-bit IC fingerprint, dual-matched 8×32-bit PCH, genesis-anchored Merkle/Fiat-Shamir ZK Acceptance Proof, and the container's signed `ContainerRoleRecord` (`web-server`, `private-desktop`, or `irc-forum`; `public` or `private`).
+- **Per-Target Fail-Closed Verification:** Any verification failure affects only that single target node (`failClosedScope: "target-only"`). The green padlock and favicon require every check (`ecdsaP384Valid`, `hybridBindingValid`, `dualMatchValid`, `icPinValid`, `timeWindowValid`, `zkRollupSettled`, `roleBindingValid`) to pass and the role digest to be pinned against the target's verified current role record.
+
+```bash
+# Issue a role-bound DNIS ZK-TLS v2 certificate against a live local dnis-container
+elysiumx2-pqc-certbot dnis-issue \
+  --container-url http://127.0.0.1:17777 \
+  --address elysium://maxim.KUz9JL2g3AFo1F.elysium \
+  --state-dir ~/.elysiumx2-dnis/maxim \
+  --out ~/.elysiumx2-dnis/maxim/zktls-cert.json \
+  --key-out ~/.elysiumx2-dnis/maxim/zktls-leaf.key.pem \
+  --json
+
+# Renew with ECDSA P-384 leaf key rotation and sequence chaining
+elysiumx2-pqc-certbot dnis-renew \
+  --cert ~/.elysiumx2-dnis/maxim/zktls-cert.json \
+  --state-dir ~/.elysiumx2-dnis/maxim \
+  --json
+
+# Verify for browser green padlock / favicon (exit 0 = green, 2 = amber, 1 = red)
+elysiumx2-pqc-certbot dnis-verify \
+  --container-url http://127.0.0.1:17777 \
+  --address elysium://maxim.KUz9JL2g3AFo1F.elysium \
+  --role-record ~/.elysiumx2-dnis/maxim/container-role.json \
+  --json
+```
